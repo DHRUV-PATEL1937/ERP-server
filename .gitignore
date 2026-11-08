@@ -1,0 +1,7 @@
+node_modules/
+coverage/
+.local-mongodb/
+.env
+.env.*
+!.env.example
+*.log

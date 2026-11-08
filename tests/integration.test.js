@@ -1,0 +1,421 @@
+import { beforeAll, afterAll, describe, it, expect } from "vitest";
+import { MongoMemoryReplSet } from "mongodb-memory-server";
+import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
+import request from "supertest";
+import jwt from "jsonwebtoken";
+import { createApp } from "../src/app.js";
+import {
+  Organization,
+  User,
+  Product,
+  Document,
+  Movement,
+  Payment,
+} from "../src/models/index.js";
+let mongo, app, token, otherToken, viewerToken, product, customer, supplier;
+const auth = (t) => ({ Authorization: `Bearer ${t}` });
+const post = (path, body, t = token, key = crypto.randomUUID()) =>
+  request(app)
+    .post(`/api/v1${path}`)
+    .set({ ...auth(t), "Idempotency-Key": key })
+    .send(body);
+beforeAll(async () => {
+  process.env.NODE_ENV = "test";
+  process.env.JWT_SECRET = "integration-test-secret-longer-than-32-characters";
+  mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  await mongoose.connect(mongo.getUri());
+  app = createApp();
+  const hash = await bcrypt.hash("Correct-Horse-123", 4);
+  const a = await Organization.create({ name: "Farm A" });
+  const b = await Organization.create({ name: "Farm B" });
+  await User.create([
+    {
+      organization: a._id,
+      name: "Admin",
+      email: "admin@farm.test",
+      passwordHash: hash,
+      role: "admin",
+    },
+    {
+      organization: b._id,
+      name: "Other",
+      email: "other@farm.test",
+      passwordHash: hash,
+      role: "admin",
+    },
+    {
+      organization: a._id,
+      name: "Viewer",
+      email: "viewer@farm.test",
+      passwordHash: hash,
+      role: "viewer",
+    },
+  ]);
+  for (const model of [Product, Document, Movement, Payment])
+    await model.init();
+  for (const [email, set] of [
+    ["admin@farm.test", (v) => (token = v)],
+    ["other@farm.test", (v) => (otherToken = v)],
+    ["viewer@farm.test", (v) => (viewerToken = v)],
+  ]) {
+    const r = await post("/auth/login", {
+      email,
+      password: "Correct-Horse-123",
+    });
+    expect(r.status).toBe(200);
+    set(r.body.data.token);
+  }
+  product = (
+    await post("/products", {
+      name: "Tomatoes",
+      sku: "TOM-001",
+      unit: "kg",
+      price: 1250,
+      cost: 800,
+      reorderLevel: 2,
+    })
+  ).body.data;
+  customer = (await post("/customers", { name: "Green Kitchen" })).body.data;
+  supplier = (await post("/suppliers", { name: "Good Farm" })).body.data;
+}, 180000);
+afterAll(async () => {
+  await mongoose.disconnect();
+  await mongo?.stop();
+});
+describe("authentication and tenant isolation", () => {
+  it("rejects unauthenticated and invalid login requests", async () => {
+    expect((await request(app).get("/api/v1/products")).status).toBe(401);
+    expect(
+      (await post("/auth/login", { email: "admin@farm.test", password: "bad" }))
+        .status,
+    ).toBe(401);
+  });
+  it("does not expose password hashes or session internals", async () => {
+    const r = await request(app).get("/api/v1/auth/me").set(auth(token));
+    expect(r.status).toBe(200);
+    expect(JSON.stringify(r.body)).not.toMatch(/passwordHash|sessionVersion/);
+  });
+  it("isolates lists, search and id writes", async () => {
+    const r = await request(app)
+      .get("/api/v1/products?q=Tomatoes")
+      .set(auth(otherToken));
+    expect(r.body.data).toEqual([]);
+    expect(
+      (await request(app).get("/api/v1/search?q=Tom").set(auth(otherToken)))
+        .body.data,
+    ).toEqual([]);
+    expect(
+      (
+        await request(app)
+          .patch(`/api/v1/products/${product._id}`)
+          .set(auth(otherToken))
+          .send({ name: "Stolen" })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await post(
+          "/orders",
+          {
+            contact: customer._id,
+            lines: [{ product: product._id, quantity: 1 }],
+          },
+          otherToken,
+        )
+      ).status,
+    ).toBe(400);
+  });
+  it("rejects viewer writes and privilege escalation", async () => {
+    expect(
+      (
+        await post(
+          "/products",
+          { name: "Forbidden", sku: "X", price: 10 },
+          viewerToken,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (await request(app).get("/api/v1/users").set(auth(viewerToken))).status,
+    ).toBe(403);
+    expect(
+      (await post("/customers", { name: "Injected", organization: "123" }))
+        .status,
+    ).toBe(400);
+  });
+  it("rejects negative quantities, invalid products and injected values", async () => {
+    expect(
+      (
+        await post("/orders", {
+          contact: customer._id,
+          lines: [{ product: product._id, quantity: -1 }],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (await post("/products", { name: "Bad", sku: "BAD", price: -1 })).status,
+    ).toBe(400);
+    expect((await post("/customers", { name: { $ne: null } })).status).toBe(
+      400,
+    );
+  });
+});
+describe("connected operational workflows", () => {
+  let order, purchase, invoice;
+  it("creates a server-priced order and safely retries creation", async () => {
+    const key = crypto.randomUUID();
+    const body = {
+      contact: customer._id,
+      lines: [{ product: product._id, quantity: 2, price: 1 }],
+    };
+    const a = await post("/orders", body, token, key);
+    expect(a.status).toBe(201);
+    order = a.body.data;
+    expect(order.total).toBe(2500);
+    const b = await post("/orders", body, token, key);
+    expect(b.body.data._id).toBe(order._id);
+    expect(
+      (
+        await post(`/documents/${order._id}/transition`, {
+          action: "confirmed",
+        })
+      ).status,
+    ).toBe(200);
+  });
+  it("rejects insufficient stock without partial mutation", async () => {
+    expect(
+      (
+        await post(`/documents/${order._id}/transition`, {
+          action: "fulfilled",
+        })
+      ).status,
+    ).toBe(409);
+    expect((await Product.findById(product._id)).stock).toBe(0);
+    expect((await Document.findById(order._id)).status).toBe("confirmed");
+  });
+  it("receives partial quantities once despite retries", async () => {
+    purchase = (
+      await post("/purchase-orders", {
+        contact: supplier._id,
+        lines: [{ product: product._id, quantity: 10 }],
+      })
+    ).body.data;
+    expect(
+      (
+        await post(`/documents/${purchase._id}/transition`, {
+          action: "confirmed",
+        })
+      ).status,
+    ).toBe(200);
+    const key = crypto.randomUUID();
+    const body = { lines: [{ product: product._id, quantity: 4 }] };
+    const a = await post(
+      `/documents/${purchase._id}/receive`,
+      body,
+      token,
+      key,
+    );
+    expect(a.status).toBe(200);
+    expect(a.body.data.status).toBe("partial");
+    const b = await post(
+      `/documents/${purchase._id}/receive`,
+      body,
+      token,
+      key,
+    );
+    expect(b.status).toBe(200);
+    expect((await Product.findById(product._id)).stock).toBe(4);
+    expect(
+      (
+        await post(`/documents/${purchase._id}/receive`, {
+          lines: [{ product: product._id, quantity: 7 }],
+        })
+      ).status,
+    ).toBe(400);
+    expect((await Product.findById(product._id)).stock).toBe(4);
+  });
+  it("fulfills once and records inventory history", async () => {
+    expect(
+      (
+        await post(`/documents/${order._id}/transition`, {
+          action: "fulfilled",
+        })
+      ).status,
+    ).toBe(200);
+    expect((await Product.findById(product._id)).stock).toBe(2);
+    expect(
+      (
+        await post(`/documents/${order._id}/transition`, {
+          action: "fulfilled",
+        })
+      ).status,
+    ).toBe(409);
+    expect(await Movement.countDocuments({ source: order._id })).toBe(1);
+  });
+  it("creates one invoice and rejects cross-tenant detail access", async () => {
+    invoice = (await post(`/documents/${order._id}/invoice`, {})).body.data;
+    expect(invoice.total).toBe(2500);
+    expect(
+      (await post(`/documents/${order._id}/invoice`, {})).body.data._id,
+    ).toBe(invoice._id);
+    expect(
+      (
+        await request(app)
+          .get(`/api/v1/documents/${invoice._id}`)
+          .set(auth(otherToken))
+      ).status,
+    ).toBe(404);
+  });
+  it("records one payment per key and rejects overpayment", async () => {
+    const key = crypto.randomUUID();
+    const a = await post(
+      `/documents/${invoice._id}/pay`,
+      { amount: 1000 },
+      token,
+      key,
+    );
+    expect(a.status).toBe(200);
+    expect(
+      (
+        await post(
+          `/documents/${invoice._id}/pay`,
+          { amount: 1000 },
+          token,
+          key,
+        )
+      ).body.data._id,
+    ).toBe(a.body.data._id);
+    expect((await Document.findById(invoice._id)).paid).toBe(1000);
+    expect(
+      (await post(`/documents/${invoice._id}/pay`, { amount: 2000 })).status,
+    ).toBe(400);
+    expect(
+      (await post(`/documents/${invoice._id}/pay`, { amount: 1500 })).status,
+    ).toBe(200);
+    expect((await Document.findById(invoice._id)).status).toBe("paid");
+  });
+  it("updates dashboard and paginated lists from persisted data", async () => {
+    const d = (await request(app).get("/api/v1/dashboard").set(auth(token)))
+      .body.data;
+    expect(d.revenue).toBe(2500);
+    expect(d.receivable).toBe(0);
+    expect(d.orders).toBe(1);
+    const r = await request(app).get("/api/v1/orders?limit=1").set(auth(token));
+    expect(r.body.meta.total).toBe(1);
+    expect(r.body.data).toHaveLength(1);
+  });
+  it("cancels a draft and prevents fulfillment", async () => {
+    const draft = (
+      await post("/orders", {
+        contact: customer._id,
+        lines: [{ product: product._id, quantity: 1 }],
+      })
+    ).body.data;
+    expect(
+      (
+        await post(`/documents/${draft._id}/transition`, {
+          action: "cancelled",
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await post(`/documents/${draft._id}/transition`, {
+          action: "fulfilled",
+        })
+      ).status,
+    ).toBe(409);
+  });
+
+  it("rejects expired sessions", async () => {
+    const user = await User.findOne({ email: "admin@farm.test" });
+    const expired = jwt.sign(
+      { sub: String(user._id), version: 0 },
+      process.env.JWT_SECRET,
+      { expiresIn: -1 },
+    );
+    expect(
+      (await request(app).get("/api/v1/products").set(auth(expired))).status,
+    ).toBe(401);
+  });
+  it("keeps fractional stock exact to three decimal places", async () => {
+    const p = (
+      await post("/products", {
+        name: "Basil",
+        sku: "BAS-001",
+        price: 1000,
+        cost: 500,
+      })
+    ).body.data;
+    const po = (
+      await post("/purchase-orders", {
+        contact: supplier._id,
+        lines: [{ product: p._id, quantity: 0.3 }],
+      })
+    ).body.data;
+    await post(`/documents/${po._id}/transition`, { action: "confirmed" });
+    for (const quantity of [0.1, 0.2])
+      expect(
+        (
+          await post(`/documents/${po._id}/receive`, {
+            lines: [{ product: p._id, quantity }],
+          })
+        ).status,
+      ).toBe(200);
+    expect((await Product.findById(p._id)).stock).toBe(0.3);
+  });
+  it("rejects unsafe totals and over-precise quantities", async () => {
+    expect(
+      (
+        await post("/orders", {
+          contact: customer._id,
+          lines: [{ product: product._id, quantity: 0.0001 }],
+        })
+      ).status,
+    ).toBe(400);
+    const p = (
+      await post("/products", {
+        name: "Expensive",
+        sku: "BIG",
+        price: 100000000,
+      })
+    ).body.data;
+    expect(
+      (
+        await post("/orders", {
+          contact: customer._id,
+          lines: [{ product: p._id, quantity: 1000000 }],
+        })
+      ).status,
+    ).toBe(400);
+  });
+  it("concurrent fulfillment cannot oversell", async () => {
+    const a = (
+      await post("/orders", {
+        contact: customer._id,
+        lines: [{ product: product._id, quantity: 2 }],
+      })
+    ).body.data;
+    const b = (
+      await post("/orders", {
+        contact: customer._id,
+        lines: [{ product: product._id, quantity: 2 }],
+      })
+    ).body.data;
+    await post(`/documents/${a._id}/transition`, { action: "confirmed" });
+    await post(`/documents/${b._id}/transition`, { action: "confirmed" });
+    const rs = await Promise.all([
+      post(`/documents/${a._id}/transition`, { action: "fulfilled" }),
+      post(`/documents/${b._id}/transition`, { action: "fulfilled" }),
+    ]);
+    expect(rs.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect((await Product.findById(product._id)).stock).toBe(0);
+  });
+  it("revokes bearer sessions on logout", async () => {
+    expect((await post("/auth/logout", {})).status).toBe(200);
+    expect(
+      (await request(app).get("/api/v1/products").set(auth(token))).status,
+    ).toBe(401);
+  });
+});

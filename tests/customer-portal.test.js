@@ -1,0 +1,59 @@
+import { beforeAll, afterAll, it, expect } from "vitest";
+import { MongoMemoryReplSet } from "mongodb-memory-server";
+import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
+import request from "supertest";
+import jwt from "jsonwebtoken";
+import { createApp } from "../src/app.js";
+import { Organization, User, Contact, Product, Document } from "../src/models/index.js";
+import { PricingRule } from "../src/models/operations.js";
+let db,app,org,admin,a,b,p,tokenA,tokenB,codeA;
+const get=(path,token)=>request(app).get('/api/v1'+path).set('Authorization','Bearer '+token);
+const post=(path,body,token,key=crypto.randomUUID())=>request(app).post('/api/v1'+path).set('Authorization','Bearer '+token).set('Idempotency-Key',key).send(body);
+beforeAll(async()=>{
+  process.env.NODE_ENV='test';process.env.JWT_SECRET='customer-test-secret-which-is-long-enough';
+  db=await MongoMemoryReplSet.create({replSet:{count:1}});await mongoose.connect(db.getUri());app=createApp();
+  org=await Organization.create({name:'Local portal test',currency:'AUD'});
+  const u=await User.create({organization:org._id,name:'Admin',email:'admin@portal.test',passwordHash:await bcrypt.hash('Test-Password-123',4),role:'admin'});
+  admin=jwt.sign({sub:String(u._id),version:0},process.env.JWT_SECRET);
+  [a,b]=await Contact.create([{organization:org._id,name:'Client A',kind:'customer'},{organization:org._id,name:'Client B',kind:'customer'}]);
+  p=await Product.create({organization:org._id,name:'Spinach',sku:'SP',price:600,cost:250});
+  await PricingRule.create({organization:org._id,product:p._id,customer:a._id,price:450,start:new Date('2020-01-01'),end:new Date('2099-01-01')});
+  for(const c of [a,b]){
+    const r=await request(app).patch('/api/v1/customers/'+c._id+'/portal').set('Authorization','Bearer '+admin).send({enabled:true,showPrices:c===a,generateCode:true});expect(r.status).toBe(200);
+    if(c===a)codeA=r.body.data.code;
+    const login=await post('/customer/login',{code:r.body.data.code});expect(login.status).toBe(200);if(c===a)tokenA=login.body.data.token;else tokenB=login.body.data.token;
+  }
+},180000);
+afterAll(async()=>{await mongoose.disconnect();await db?.stop()});
+it('uses client prices and redacts prices and stock when disabled',async()=>{
+  const x=await get('/customer/catalog',tokenA),y=await get('/customer/catalog',tokenB);
+  expect(x.body.data[0].price).toBe(450);expect(y.body.data[0].price).toBeUndefined();expect(y.body.data[0].cost).toBeUndefined();expect(y.body.data[0].stock).toBeUndefined();
+});
+it('creates normal server-priced orders, rejects forged prices and retries idempotently',async()=>{
+  const body={lines:[{product:String(p._id),quantity:2}],deliveryDate:'2090-01-02T12:00:00.000Z'},key=crypto.randomUUID();
+  const x=await post('/customer/orders',body,tokenA,key);expect(x.status).toBe(201);expect(x.body.data.total).toBe(900);
+  const y=await post('/customer/orders',body,tokenA,key);expect(y.body.data._id).toBe(x.body.data._id);
+  const stored=await Document.findById(x.body.data._id);expect(String(stored.contact)).toBe(String(a._id));expect(stored.status).toBe('draft');
+  expect((await get('/customer/orders/'+stored._id,tokenB)).status).toBe(404);
+  expect((await post('/customer/orders',{...body,lines:[{...body.lines[0],price:1}]},tokenA)).status).toBe(400);
+  expect((await get('/orders',tokenA)).status).toBe(401);
+  expect((await get('/customer/orders',tokenB)).body.data).toEqual([]);
+});
+it('keeps saved lists private and rejects cross-tenant products',async()=>{
+  const x=await post('/customer/saved-orders',{name:'Usual',lines:[{product:String(p._id),quantity:3}]},tokenA);expect(x.status).toBe(201);
+  expect((await get('/customer/saved-orders',tokenB)).body.data).toEqual([]);
+  expect((await request(app).delete('/api/v1/customer/saved-orders/'+x.body.data._id).set('Authorization','Bearer '+tokenB)).status).toBe(404);
+  const other=await Organization.create({name:'Other'});const q=await Product.create({organization:other._id,name:'Other produce',sku:'OTHER',price:1});
+  expect((await post('/customer/saved-orders',{name:'Invalid',lines:[{product:String(q._id),quantity:1}]},tokenA)).status).toBe(400);
+});
+it('revokes existing sessions and code access when portal is disabled',async()=>{
+  const draft=await Document.create({organization:org._id,kind:'invoice',number:'DRAFT-INVOICE-PRIVATE',contact:a._id,contactName:a.name,lines:[{product:p._id,name:p.name,unit:'kg',quantity:1,price:450}],total:450,date:new Date(),status:'draft'});
+  expect((await get('/customer/orders/'+draft._id,tokenA)).status).toBe(404);
+  const order=await Document.findOne({organization:org._id,kind:'order',contact:a._id});
+  expect((await post('/customer/orders/'+order._id+'/cancel',{},tokenB)).status).toBe(404);
+  expect((await post('/customer/orders/'+order._id+'/cancel',{},tokenA)).status).toBe(200);
+  expect((await Document.findById(order._id)).status).toBe('cancelled');
+  await request(app).patch('/api/v1/customers/'+a._id+'/portal').set('Authorization','Bearer '+admin).send({enabled:false,showPrices:true});
+  expect((await get('/customer/catalog',tokenA)).status).toBe(401);expect((await post('/customer/login',{code:codeA})).status).toBe(401);
+});
