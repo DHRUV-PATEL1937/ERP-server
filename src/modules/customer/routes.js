@@ -48,7 +48,7 @@ router.post("/login", rateLimit({ windowMs: 900000, limit: 15, message: { error:
   const input = z.union([z.object({ code: z.string().trim().min(6).max(12).regex(/^[a-z0-9]+$/i) }).strict(), z.object({ email: z.string().email(), password: z.string().min(1).max(200) }).strict()]).parse(req.body);
   const customer = await Contact.findOne({ ...(input.code ? { portalCodeDigest: digest(input.code) } : { email: input.email.toLowerCase() }), kind: "customer", archived: false, portalEnabled: true }).select("+portalPasswordHash");
   assert(customer && (input.code || (customer.portalPasswordHash && await bcrypt.compare(input.password, customer.portalPasswordHash))), 401, "The code or credentials were not recognised, or ordering is disabled");
-  const token = jwt.sign({ sub: String(customer._id), version: customer.portalSessionVersion, kind: "customer" }, process.env.JWT_SECRET, { expiresIn: "30m", algorithm: "HS256" });
+  const token = jwt.sign({ sub: String(customer._id), version: customer.portalSessionVersion, kind: "customer" }, process.env.JWT_SECRET, { algorithm: "HS256" });
   res.json({ data: { token, customer: identity(customer), organization: orgInfo(await Organization.findById(customer.organization)) } });
 });
 

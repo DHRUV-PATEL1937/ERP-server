@@ -64,6 +64,8 @@ beforeAll(async () => {
       password: "Correct-Horse-123",
     });
     expect(r.status).toBe(200);
+    const claims = jwt.verify(r.body.data.token, process.env.JWT_SECRET, { clockTimestamp: Math.floor(Date.now() / 1000) + 366 * 86400 });
+    expect(claims.exp).toBeUndefined();
     set(r.body.data.token);
   }
   product = (

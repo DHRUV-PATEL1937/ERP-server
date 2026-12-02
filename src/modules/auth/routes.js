@@ -29,7 +29,7 @@ router.post(
     const token = jwt.sign(
       { sub: String(user._id), version: user.sessionVersion },
       process.env.JWT_SECRET,
-      { expiresIn: "30m", algorithm: "HS256" },
+      { algorithm: "HS256" },
     );
     res.json({
       data: {

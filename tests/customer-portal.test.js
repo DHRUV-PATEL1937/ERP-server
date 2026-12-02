@@ -22,7 +22,7 @@ beforeAll(async()=>{
   for(const c of [a,b]){
     const r=await request(app).patch('/api/v1/customers/'+c._id+'/portal').set('Authorization','Bearer '+admin).send({enabled:true,showPrices:c===a,generateCode:true});expect(r.status).toBe(200);
     if(c===a)codeA=r.body.data.code;
-    const login=await post('/customer/login',{code:r.body.data.code});expect(login.status).toBe(200);if(c===a)tokenA=login.body.data.token;else tokenB=login.body.data.token;
+    const login=await post('/customer/login',{code:r.body.data.code});expect(login.status).toBe(200);expect(jwt.verify(login.body.data.token,process.env.JWT_SECRET,{clockTimestamp:Math.floor(Date.now()/1000)+366*86400}).exp).toBeUndefined();if(c===a)tokenA=login.body.data.token;else tokenB=login.body.data.token;
   }
 },180000);
 afterAll(async()=>{await mongoose.disconnect();await db?.stop()});
