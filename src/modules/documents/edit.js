@@ -1,6 +1,6 @@
 import { Product, Contact, Document } from "../../models/index.js";
 import { assert } from "../../utils/errors.js";
-import { transaction, activity, totalFor } from "./service.js";
+import { transaction, activity, totalFor, contactFor } from "./service.js";
 import { sellingPrice } from "../operations/pricing.js";
 export async function editDocument(req) {
   return transaction(async (session) => {
@@ -40,6 +40,7 @@ export async function editDocument(req) {
         name: product.name,
         unit: product.unit,
         quantity: line.quantity,
+        taxRate: product.taxRate ?? 0,
         price: supplier
           ? (line.price ?? product.cost)
           : await sellingPrice(
@@ -53,6 +54,7 @@ export async function editDocument(req) {
     }
     doc.contact = contact._id;
     doc.contactName = contact.name;
+    doc.printContact = contactFor(contact);
     doc.lines = lines;
     doc.total = totalFor(lines);
     doc.notes = input.notes;

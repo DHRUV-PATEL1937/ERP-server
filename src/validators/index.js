@@ -9,6 +9,7 @@ export const product = z
     unit: z.enum(["kg", "g", "piece", "bunch", "box", "bag", "pack", "punnet"]).default("kg"),
     price: money,
     cost: money.default(0),
+    taxRate: z.union([z.literal(0), z.literal(10)]).default(0),
     reorderLevel: z.number().min(0).max(1000000).default(10),
   })
   .strict();
@@ -18,6 +19,7 @@ export const contact = z
     email: z.union([z.string().email(), z.literal("")]).default(""),
     phone: z.string().max(40).default(""),
     address: z.string().max(1000).default(""),
+    abn: z.string().max(40).default(""),
     notes: z.string().max(2000).default(""),
   })
   .strict();

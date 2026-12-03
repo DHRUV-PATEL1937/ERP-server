@@ -169,6 +169,9 @@ describe("reference catalogue and procurement", () => {
     expect(result.status).toBe(200);
     purchase = result.body.data[0];
     expect(purchase.total).toBe(2800);
+    expect(purchase.printIdentity.name).toBeTruthy();
+    expect(purchase.printContact.name).toBeTruthy();
+    expect(purchase.lines[0].taxRate).toBe(0);
     expect(
       (await post(`/buying-windows/${window._id}/purchase`, body)).body.data[0]
         ._id,

@@ -414,6 +414,42 @@ describe("connected operational workflows", () => {
     expect(rs.map((r) => r.status).sort()).toEqual([200, 409]);
     expect((await Product.findById(product._id)).stock).toBe(0);
   });
+  it("bills only received goods after explicitly closing a short supplier delivery", async () => {
+    const p = (await post("/products", {name:"Bill test",sku:"BILL-TEST",price:220,cost:110,taxRate:10})).body.data;
+    const po = (await post("/purchase-orders", {contact:supplier._id,lines:[{product:p._id,quantity:10}]})).body.data;
+    await post(`/documents/${po._id}/transition`,{action:"confirmed"});
+    expect((await post(`/documents/${po._id}/invoice`,{})).status).toBe(409);
+    await post(`/documents/${po._id}/receive`,{lines:[{product:p._id,quantity:4}]});
+    expect((await post(`/documents/${po._id}/invoice`,{})).status).toBe(409);
+    expect((await post(`/documents/${po._id}/complete-receipt`,{reason:""})).status).toBe(400);
+    expect((await post(`/documents/${po._id}/complete-receipt`,{reason:"Supplier short"},otherToken)).status).toBe(404);
+    expect((await post(`/documents/${po._id}/complete-receipt`,{reason:"Supplier short"},viewerToken)).status).toBe(403);
+    const closed = await post(`/documents/${po._id}/complete-receipt`,{reason:"Supplier short"});
+    expect(closed.body.data.status).toBe("received");
+    expect((await post(`/documents/${po._id}/complete-receipt`,{reason:"Supplier short"})).status).toBe(200);
+    const bill = await post(`/documents/${po._id}/invoice`,{});
+    expect(bill.status).toBe(200);
+    expect(bill.body.data.total).toBe(440);
+    expect(bill.body.data.lines[0]).toMatchObject({quantity:4,taxRate:10,price:110});
+    expect(bill.body.data.printContact.name).toBe("Good Farm");
+    expect((await post(`/documents/${po._id}/invoice`,{})).body.data._id).toBe(bill.body.data._id);
+    expect((await post(`/documents/${po._id}/receive`,{lines:[{product:p._id,quantity:6}]})).status).toBe(409);
+    expect((await Product.findById(p._id)).stock).toBe(4);
+    const detail = await request(app).get(`/api/v1/documents/${bill.body.data._id}`).set(auth(token));
+    expect(detail.body.data.sourceNumber).toBe(po.number);
+  });
+  it("preserves document tax and business identity after settings and catalogue changes", async () => {
+    const settings = {name:"Farm A",currency:"INR",locale:"en-IN",timezone:"Asia/Kolkata",legalName:"Original Farm Ltd",abn:"TEST-ABN",address:"Old address",documentTerms:"Original terms"};
+    expect((await request(app).patch("/api/v1/settings").set(auth(token)).send(settings)).status).toBe(200);
+    const p = (await post("/products",{name:"Snapshot",sku:"PRINT-SNAPSHOT",price:110,cost:55,taxRate:10})).body.data;
+    const po = (await post("/purchase-orders",{contact:supplier._id,lines:[{product:p._id,quantity:1}]})).body.data;
+    await request(app).patch(`/api/v1/products/${p._id}`).set(auth(token)).send({taxRate:0});
+    await request(app).patch("/api/v1/settings").set(auth(token)).send({...settings,legalName:"Changed Farm Ltd"});
+    const saved = await Document.findById(po._id);
+    expect(saved.lines[0].taxRate).toBe(10);
+    expect(saved.printIdentity.legalName).toBe("Original Farm Ltd");
+    expect(saved.printIdentity.documentTerms).toBe("Original terms");
+  });
   it("revokes bearer sessions on logout", async () => {
     expect((await post("/auth/logout", {})).status).toBe(200);
     expect(

@@ -26,6 +26,12 @@ export const totalFor = (lines) => {
   );
   return total;
 };
+export const identityFor = (record) => Object.fromEntries(
+  ["name", "legalName", "abn", "address", "phone", "email", "documentTerms"].map(key => [key, record?.[key] || ""]),
+);
+export const contactFor = (record) => Object.fromEntries(
+  ["name", "abn", "address", "phone", "email"].map(key => [key, record?.[key] || ""]),
+);
 export async function transaction(fn) {
   const session = await mongoose.startSession();
   try {
@@ -96,6 +102,7 @@ export async function createDocument(req, kind) {
         unit: p.unit,
         quantity: l.quantity,
         price,
+        taxRate: p.taxRate ?? 0,
       });
     }
     const data = {
@@ -111,6 +118,8 @@ export async function createDocument(req, kind) {
       dueDate: req.body.dueDate,
       deliveryDate: req.body.deliveryDate || req.body.date || new Date(),
       notes: req.body.notes,
+      printIdentity: identityFor(organization),
+      printContact: contactFor(contact),
       requestKey: key,
       requestHash,
     };
@@ -332,11 +341,20 @@ export async function invoice(req) {
       kind,
     }).session(session);
     if (existing) return existing;
+    if (source.kind === "purchase")
+      assert(source.status === "received", 409, "Finish receiving this purchase before creating its supplier bill");
     assert(
       ["confirmed", "fulfilled", "received", "partial"].includes(source.status),
       409,
       "Confirm the source first",
     );
+    const lines = source.lines.toObject().map(line => ({
+      ...line,
+      quantity: source.kind === "purchase" ? line.received : line.quantity,
+    })).filter(line => line.quantity > 0);
+    assert(lines.length, 409, "No received goods to bill");
+    const organization = await Organization.findById(req.tenant).session(session);
+    const contact = await Contact.findOne({ _id: source.contact, organization: req.tenant }).session(session);
     const [doc] = await Document.create(
       [
         {
@@ -345,19 +363,37 @@ export async function invoice(req) {
           number: `${kind.toUpperCase()}-${randomUUID().slice(0, 8)}`,
           contact: source.contact,
           contactName: source.contactName,
-          lines: source.lines.toObject(),
+          lines,
           currency: source.currency,
-          total: source.total,
+          total: totalFor(lines),
           status: kind === "order" ? "draft" : "issued",
           source: source._id,
           date: new Date(),
           deliveryDate: source.deliveryDate,
           dueDate: source.dueDate,
+          printIdentity: identityFor(organization),
+          printContact: contactFor(contact),
         },
       ],
       { session },
     );
     await activity(req, `Created ${doc.number} from ${source.number}`, session);
+    return doc;
+  });
+}
+export async function completeReceipt(req) {
+  const reason = req.body?.reason;
+  assert(typeof reason === "string" && reason.trim().length >= 3 && reason.length <= 1000, 400, "Explain why receiving is finished");
+  return transaction(async session => {
+    const doc = await Document.findOne({ _id: req.params.id, organization: req.tenant, kind: "purchase" }).session(session);
+    assert(doc, 404, "Purchase order not found");
+    if (doc.status === "received") return doc;
+    assert(doc.status === "partial" && doc.lines.some(line => line.received > 0), 409, "Receive goods before finishing this purchase");
+    doc.status = "received";
+    doc.receiptClosedAt = new Date();
+    doc.receiptCloseReason = reason.trim();
+    await doc.save({ session });
+    await activity(req, `Finished receiving ${doc.number}: ${doc.receiptCloseReason}`, session);
     return doc;
   });
 }

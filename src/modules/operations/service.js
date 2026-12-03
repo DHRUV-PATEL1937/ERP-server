@@ -22,7 +22,7 @@ import {
   Article,
 } from "../../models/operations.js";
 import { assert } from "../../utils/errors.js";
-import { transaction, activity, totalFor } from "../documents/service.js";
+import { transaction, activity, totalFor, identityFor, contactFor } from "../documents/service.js";
 import { sellingPrice } from "./pricing.js";
 import { roundQuantity } from "./stock.js";
 
@@ -327,6 +327,7 @@ export async function raisePurchases(req, id) {
         unit: p.unit,
         quantity: plan.quantity,
         price: offer.price,
+        taxRate: p.taxRate ?? 0,
       });
       groups.set(key, group);
     }
@@ -341,6 +342,8 @@ export async function raisePurchases(req, id) {
             number: `PO-${randomUUID().slice(0, 8).toUpperCase()}`,
             contact: group.contact._id,
             contactName: group.contact.name,
+            printContact: contactFor(group.contact),
+            printIdentity: identityFor(await Organization.findById(req.tenant).session(session)),
             lines: group.lines,
             currency: (await Organization.findById(req.tenant).session(session)).currency,
             total: totalFor(group.lines),

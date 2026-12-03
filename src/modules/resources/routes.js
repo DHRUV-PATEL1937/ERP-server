@@ -36,6 +36,7 @@ import {
   receive,
   invoice,
   pay,
+  completeReceipt,
 } from "../documents/service.js";
 const router = Router();
 const output = (res, data) => res.json({ data });
@@ -173,13 +174,17 @@ router.get("/documents/:id", async (req, res) => {
     Payment.find({ organization: req.tenant, invoice: doc._id }),
     Movement.find({ organization: req.tenant, source: doc._id }),
   ]);
-  output(res, { ...doc.toObject(), payments, movements });
+  const source = doc.source ? await Document.findOne({_id:doc.source,organization:req.tenant}).select("number") : null;
+  output(res, { ...doc.toObject(), sourceNumber: source?.number, payments, movements });
 });
 router.post("/documents/:id/transition", writeAccess, async (req, res) =>
   output(res, await transition(req)),
 );
 router.post("/documents/:id/receive", writeAccess, async (req, res) =>
   output(res, await receive(req)),
+);
+router.post("/documents/:id/complete-receipt", writeAccess, async (req, res) =>
+  output(res, await completeReceipt(req)),
 );
 router.post("/documents/:id/invoice", writeAccess, async (req, res) =>
   output(res, await invoice(req)),
@@ -336,6 +341,12 @@ router.patch("/settings", writeAccess, async (req, res) => {
         "Australia/Sydney",
         "Europe/London",
       ]),
+      legalName: z.string().trim().max(200).optional(),
+      abn: z.string().trim().max(40).optional(),
+      address: z.string().trim().max(1000).optional(),
+      phone: z.string().trim().max(40).optional(),
+      email: z.union([z.string().email(), z.literal("")]).optional(),
+      documentTerms: z.string().max(4000).optional(),
     })
     .strict()
     .parse(req.body);
