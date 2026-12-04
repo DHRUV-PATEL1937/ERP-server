@@ -1,7 +1,6 @@
 import { Router } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { createHmac, randomBytes } from "node:crypto";
 import mongoose from "mongoose";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
@@ -15,7 +14,6 @@ import { authenticate, writeAccess } from "../../middleware/auth.js";
 import { document as documentInput } from "../../validators/index.js";
 import { activity, transition } from "../documents/service.js";
 
-const digest = code => createHmac("sha256", process.env.JWT_SECRET).update(code.trim().toUpperCase()).digest("hex");
 const id = z.string().regex(/^[a-f\d]{24}$/i);
 const savedLine = z.object({ product: id, quantity: z.number().positive().max(1000000).refine(v => Math.abs(v * 1000 - Math.round(v * 1000)) < 0.00001, "Use at most three decimal places"), salesUnit:z.string().max(30).optional() }).strict();
 const SavedOrder = mongoose.model("CustomerSavedOrder", new mongoose.Schema({ organization: mongoose.Schema.Types.ObjectId, customer: mongoose.Schema.Types.ObjectId, name: String, lines: [{ product: mongoose.Schema.Types.ObjectId, quantity: Number, salesUnit:String, _id: false }] }, { timestamps: true, strict: "throw" }));
@@ -37,7 +35,7 @@ const customerAuth = async (req, _res, next) => {
     try { payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] }); }
     catch { assert(false, 401, "Session expired. Please sign in again."); }
     assert(payload.kind === "customer", 401, "Customer session required");
-    const customer = await Contact.findOne({ _id: payload.sub, kind: "customer", archived: false }).select("+portalCodeDigest");
+    const customer = await Contact.findOne({ _id: payload.sub, kind: "customer", archived: false });
     assert(customer?.portalEnabled && customer.portalSessionVersion === payload.version, 401, "Session is no longer valid");
     req.customer = customer;
     req.tenant = customer.organization;
@@ -47,20 +45,14 @@ const customerAuth = async (req, _res, next) => {
 };
 
 router.post("/login", rateLimit({ windowMs: 900000, limit: 15, message: { error: { message: "Too many sign-in attempts. Please try again later." } } }), async (req, res) => {
-  const input = z.union([z.object({ code: z.string().trim().min(6).max(12).regex(/^[a-z0-9]+$/i) }).strict(), z.object({ email: z.string().email(), password: z.string().min(1).max(200) }).strict()]).parse(req.body);
-  const customer = await Contact.findOne({ ...(input.code ? { portalCodeDigest: digest(input.code) } : { email: input.email.toLowerCase() }), kind: "customer", archived: false, portalEnabled: true }).select("+portalPasswordHash");
-  assert(customer && (input.code || (customer.portalPasswordHash && await bcrypt.compare(input.password, customer.portalPasswordHash))), 401, "The code or credentials were not recognised, or ordering is disabled");
+  const input = z.object({ email: z.string().email().max(254), password: z.string().min(1).max(200) }).strict().parse(req.body);
+  const customer = await Contact.findOne({ email: input.email.trim().toLowerCase(), kind: "customer", archived: false, portalEnabled: true }).select("+portalPasswordHash");
+  assert(customer?.portalPasswordHash && await bcrypt.compare(input.password, customer.portalPasswordHash), 401, "Email or password was not recognised, or account access is not active");
   const token = jwt.sign({ sub: String(customer._id), version: customer.portalSessionVersion, kind: "customer" }, process.env.JWT_SECRET, { algorithm: "HS256" });
   res.json({ data: { token, customer: identity(customer), organization: orgInfo(await Organization.findById(customer.organization)) } });
 });
 
 router.get("/me", customerAuth, async (req, res) => res.json({ data: { customer: identity(req.customer), organization: orgInfo(await Organization.findById(req.tenant)) } }));
-
-router.post("/change-code",customerAuth,async(req,res)=>{
-  const body=z.object({currentCode:z.string().trim().min(6).max(12),newCode:z.string().trim().min(6).max(12).regex(/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z\d]+$/),repeatCode:z.string().trim().min(6).max(12)}).strict().parse(req.body);
-  assert(req.customer.portalCodeDigest&&digest(body.currentCode)===req.customer.portalCodeDigest,401,"Current code was not recognised");assert(body.newCode===body.repeatCode,400,"The new codes do not match");assert(body.newCode.toLowerCase()!==req.customer.name.toLowerCase(),400,"Choose a code different from the business name");
-  req.customer.portalCodeDigest=digest(body.newCode);req.customer.portalSessionVersion+=1;await req.customer.save();res.json({data:{ok:true}});
-});
 
 router.get("/catalog", customerAuth, async (req, res) => {
   const products = await Product.find({
@@ -135,15 +127,14 @@ export default router;
 export const customerAdmin = Router();
 customerAdmin.use("/:id/portal", authenticate, writeAccess);
 customerAdmin.get("/:id/portal", async (req, res) => {
-  const c = await Contact.findOne({ _id: id.parse(req.params.id), organization: req.tenant, kind: "customer" }).select("+portalCodeDigest"); assert(c, 404, "Client not found");
-  res.json({ data: { enabled: c.portalEnabled, showPrices: c.portalShowPrices, hasCode: !!c.portalCodeDigest } });
+  const c = await Contact.findOne({ _id: id.parse(req.params.id), organization: req.tenant, kind: "customer" }); assert(c, 404, "Client not found");
+  res.json({ data: { enabled: c.portalEnabled, showPrices: c.portalShowPrices, hasPassword: !!(await Contact.exists({ _id:c._id, portalPasswordHash:{ $type:"string" } })) } });
 });
 customerAdmin.patch("/:id/portal", async (req, res) => {
-  const input = z.object({ enabled: z.boolean(), showPrices: z.boolean(), generateCode: z.boolean().default(false) }).strict().parse(req.body);
+  const input = z.object({ enabled: z.boolean(), showPrices: z.boolean(), password: z.string().min(10).max(200).optional() }).strict().parse(req.body);
   const c = await Contact.findOne({ _id: id.parse(req.params.id), organization: req.tenant, kind: "customer", archived: false }); assert(c, 404, "Client not found");
-  const code = input.generateCode ? randomBytes(6).toString("hex").toUpperCase() : undefined;
   c.portalEnabled = input.enabled; c.portalShowPrices = input.showPrices; c.portalSessionVersion += 1;
-  if (code) c.portalCodeDigest = digest(code);
+  if (input.password) c.portalPasswordHash = await bcrypt.hash(input.password, 12);
   await c.save(); await activity(req, `Updated portal access for ${c.name}`);
-  res.json({ data: { enabled: c.portalEnabled, showPrices: c.portalShowPrices, ...(code ? { code } : {}) } });
+  res.json({ data: { enabled: c.portalEnabled, showPrices: c.portalShowPrices, hasPassword: Boolean(input.password) || Boolean(await Contact.exists({ _id:c._id, portalPasswordHash:{ $type:"string" } })) } });
 });
