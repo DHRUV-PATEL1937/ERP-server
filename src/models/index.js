@@ -75,7 +75,7 @@ export const Product = mongoose.model(
       sellingUnits: [{code:String,label:String,factor:Number,price:Number,autoPrice:Boolean,sellable:Boolean,fractional:Boolean,_id:false}],
       retailerPrice: { type: Number, min: 0 },
       wholesalePrice: { type: Number, min: 0 },
-      wholesaleMinimum: { type: Number, min: 1, default: 1 },
+      wholesaleMinimum: { type: Number, min: 1, default: 5 },
       taxRate: { type: Number, enum: [0, 10], default: 0 },
       currency: { type: String, enum: ["INR", "USD", "AUD", "GBP", "EUR"] },
       reorderLevel: { type: Number, min: 0, default: 10 },
