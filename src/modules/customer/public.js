@@ -9,12 +9,13 @@ const Submission = mongoose.model("PublicSubmission", new mongoose.Schema({ orga
 const router=Router();
 const text=z.string().trim().min(1).max(200);
 const input=z.discriminatedUnion("kind",[
-  z.object({kind:z.literal("trade"),businessName:text,abn:z.string().regex(/^\d{11}$/, "Enter an 11-digit ABN"),contactName:text,email:z.string().email(),phone:text,address:z.string().max(1000).default(""),message:z.string().max(2000).default("")}).strict(),
+  z.object({kind:z.literal("trade"),customerType:z.enum(["retailer","wholesaler"]).default("wholesaler"),businessName:text,abn:z.string().trim().default(""),contactName:text,email:z.string().email(),phone:text,address:z.string().max(1000).default(""),message:z.string().max(2000).default("")}).strict(),
   z.object({kind:z.literal("contact"),name:text,email:z.string().email(),phone:z.string().max(40).default(""),topic:text,message:z.string().trim().min(1).max(2000)}).strict(),
   z.object({kind:z.literal("newsletter"),email:z.string().email()}).strict()
 ]);
 router.post("/submissions",rateLimit({windowMs:900000,limit:10,message:{error:{message:"Too many requests. Please try again later."}}}),async(req,res)=>{
   const body=input.parse(req.body);
+  assert(body.kind!=="trade"||body.customerType!=="wholesaler"||/^\d{11}$/.test(body.abn),400,"Wholesaler applications require an 11-digit ABN");
   let org;
   if(process.env.PUBLIC_ORGANIZATION_ID) org=await Organization.findById(process.env.PUBLIC_ORGANIZATION_ID);
   else { const orgs=await Organization.find().limit(2); if(orgs.length===1)org=orgs[0]; }

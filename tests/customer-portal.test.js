@@ -30,6 +30,16 @@ it('uses client prices and redacts prices and stock when disabled',async()=>{
   const x=await get('/customer/catalog',tokenA),y=await get('/customer/catalog',tokenB);
   expect(x.body.data[0].price).toBe(450);expect(y.body.data[0].price).toBeUndefined();expect(y.body.data[0].cost).toBeUndefined();expect(y.body.data[0].stock).toBeUndefined();
 });
+it('receives retailer and wholesaler signup applications without creating live customer access',async()=>{
+  const base={businessName:'Market Applicant',contactName:'Taylor',email:'apply@example.test',phone:'0400000000',address:'Perth'};
+  const retailer=await request(app).post('/api/v1/public/submissions').send({kind:'trade',customerType:'retailer',...base});
+  expect(retailer.status).toBe(201);expect(retailer.body.data.message).toMatch(/review/);
+  const wholesaler=await request(app).post('/api/v1/public/submissions').send({kind:'trade',customerType:'wholesaler',abn:'12345678901',...base,email:'wholesale@example.test'});
+  expect(wholesaler.status).toBe(201);
+  const invalid=await request(app).post('/api/v1/public/submissions').send({kind:'trade',customerType:'wholesaler',...base});
+  expect(invalid.status).toBe(400);
+  expect(await Contact.countDocuments({organization:org._id,kind:'customer'})).toBe(2);
+});
 it('creates normal server-priced orders, rejects forged prices and retries idempotently',async()=>{
   const body={lines:[{product:String(p._id),quantity:2}],deliveryDate:'2090-01-02T12:00:00.000Z'},key=crypto.randomUUID();
   const x=await post('/customer/orders',body,tokenA,key);expect(x.status).toBe(201);expect(x.body.data.total).toBe(900);
