@@ -19,7 +19,7 @@ const digest = code => createHmac("sha256", process.env.JWT_SECRET).update(code.
 const id = z.string().regex(/^[a-f\d]{24}$/i);
 const savedLine = z.object({ product: id, quantity: z.number().positive().max(1000000).refine(v => Math.abs(v * 1000 - Math.round(v * 1000)) < 0.00001, "Use at most three decimal places"), salesUnit:z.string().max(30).optional() }).strict();
 const SavedOrder = mongoose.model("CustomerSavedOrder", new mongoose.Schema({ organization: mongoose.Schema.Types.ObjectId, customer: mongoose.Schema.Types.ObjectId, name: String, lines: [{ product: mongoose.Schema.Types.ObjectId, quantity: Number, salesUnit:String, _id: false }] }, { timestamps: true, strict: "throw" }));
-const identity = c => ({ id: c._id, name: c.name, email: c.email, showPrices: c.portalShowPrices !== false });
+const identity = c => ({ id: c._id, name: c.name, email: c.email, customerType: c.customerType || "retailer", showPrices: c.portalShowPrices !== false });
 const orgInfo = o => ({ name: o.name, currency: o.currency, locale: o.locale, timezone: o.timezone });
 const scope = req => ({ organization: req.tenant, contact: req.customer._id, $or: [{kind:{$in:["order","quote"]}},{kind:"invoice",status:{$nin:["draft","cancelled"]}}] });
 function visibleDocument(doc, customer) {
@@ -72,8 +72,10 @@ router.get("/catalog", customerAuth, async (req, res) => {
     const basePrice=await sellingPrice(req.tenant,p,req.customer._id,date);
     const unitOptions=await Promise.all(productUnits(p).map(async u=>{
       const agreed=await AgreedPrice.findOne({organization:req.tenant,product:p._id,customer:req.customer._id,unit:u.code});
-      const price=basePrice!==p.price?Math.round(basePrice*u.factor):agreed?.price??(u.autoPrice?Math.round((p.loadedCost??p.cost)*u.factor*(1+(org.defaultMarkup??25)/100)):u.price??Math.round(p.price*u.factor));
-      return {code:u.code,label:u.label,factor:u.factor,fractional:u.fractional,...(req.customer.portalShowPrices!==false?{price}:{})};
+      const tierPrice=req.customer.customerType==="wholesaler"?(u.wholesalePrice??(p.wholesalePrice==null?undefined:Math.round(p.wholesalePrice*u.factor))):(u.retailerPrice??(p.retailerPrice==null?undefined:Math.round(p.retailerPrice*u.factor)));
+      const price=agreed?.price??tierPrice??(basePrice!==p.price?Math.round(basePrice*u.factor):(u.autoPrice?Math.round((p.loadedCost??p.cost)*u.factor*(1+(org.defaultMarkup??25)/100)):u.price??Math.round(p.price*u.factor)));
+      const minimum=req.customer.customerType==="wholesaler"?(u.wholesaleMinimum??p.wholesaleMinimum??1):1;
+      return {code:u.code,label:u.label,factor:u.factor,fractional:u.fractional,minimum,...(req.customer.portalShowPrices!==false?{price}:{})};
     }));
     return ({
     id: p._id,
@@ -97,6 +99,7 @@ router.get("/orders", customerAuth, async (req, res) => {
 router.post("/orders", customerAuth, async (req, res) => {
   const input = z.object({ lines: z.array(savedLine).min(1).max(100), deliveryDate: z.string().datetime(), notes: z.string().max(2000).default("") }).strict().parse(req.body);
   assert(new Date(input.deliveryDate).getTime() >= Date.now() - 60000, 400, "Choose a future delivery date");
+  if(req.customer.customerType==="wholesaler")for(const line of input.lines){const p=await Product.findOne({_id:line.product,organization:req.tenant,archived:false});assert(p,404,"Product not found");const unit=productUnits(p).find(u=>u.code===(line.salesUnit||p.unit));const minimum=unit?.wholesaleMinimum??p.wholesaleMinimum??1;assert(line.quantity>=minimum,400,`${p.name} has a wholesale minimum of ${minimum} ${unit?.label||p.unit}`);}
   req.body = documentInput.parse({ ...input, contact: String(req.customer._id) });
   const doc = await createDocument(req, "order");
   res.status(201).json({ data: visibleDocument(doc, req.customer) });

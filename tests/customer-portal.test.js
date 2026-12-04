@@ -17,7 +17,7 @@ beforeAll(async()=>{
   const u=await User.create({organization:org._id,name:'Admin',email:'admin@portal.test',passwordHash:await bcrypt.hash('Test-Password-123',4),role:'admin'});
   admin=jwt.sign({sub:String(u._id),version:0},process.env.JWT_SECRET);
   [a,b]=await Contact.create([{organization:org._id,name:'Client A',kind:'customer'},{organization:org._id,name:'Client B',kind:'customer'}]);
-  p=await Product.create({organization:org._id,name:'Spinach',sku:'SP',price:600,cost:250});
+  p=await Product.create({organization:org._id,name:'Spinach',sku:'SP',price:600,cost:250,retailerPrice:500,wholesalePrice:400,wholesaleMinimum:5});
   await PricingRule.create({organization:org._id,product:p._id,customer:a._id,price:450,start:new Date('2020-01-01'),end:new Date('2099-01-01')});
   for(const c of [a,b]){
     const r=await request(app).patch('/api/v1/customers/'+c._id+'/portal').set('Authorization','Bearer '+admin).send({enabled:true,showPrices:c===a,generateCode:true});expect(r.status).toBe(200);
@@ -39,6 +39,16 @@ it('creates normal server-priced orders, rejects forged prices and retries idemp
   expect((await post('/customer/orders',{...body,lines:[{...body.lines[0],price:1}]},tokenA)).status).toBe(400);
   expect((await get('/orders',tokenA)).status).toBe(401);
   expect((await get('/customer/orders',tokenB)).body.data).toEqual([]);
+});
+it('shows tier pricing and enforces wholesaler minimums at checkout',async()=>{
+  await Contact.updateOne({_id:b._id},{$set:{customerType:'wholesaler',portalShowPrices:true}});
+  const catalog=await get('/customer/catalog',tokenB);
+  expect(catalog.body.data[0].unitOptions[0]).toMatchObject({price:400,minimum:5});
+  const body={deliveryDate:'2090-01-02T12:00:00.000Z',lines:[{product:String(p._id),quantity:4}]};
+  const rejected=await post('/customer/orders',body,tokenB);
+  expect(rejected.status).toBe(400);expect(rejected.body.error.message).toMatch(/minimum of 5/);
+  const accepted=await post('/customer/orders',{...body,lines:[{...body.lines[0],quantity:5}]},tokenB);
+  expect(accepted.status).toBe(201);expect(accepted.body.data.total).toBe(2000);
 });
 it('keeps saved lists private and rejects cross-tenant products',async()=>{
   const x=await post('/customer/saved-orders',{name:'Usual',lines:[{product:String(p._id),quantity:3}]},tokenA);expect(x.status).toBe(201);

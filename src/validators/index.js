@@ -23,6 +23,7 @@ export const contact = z
     address: z.string().max(1000).default(""),
     abn: z.string().max(40).default(""),
     notes: z.string().max(2000).default(""),
+    customerType: z.enum(["retailer", "wholesaler"]).optional(),
   })
   .strict();
 export const document = z

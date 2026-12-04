@@ -8,6 +8,8 @@ import {locked,reference} from "./service.js";
 import {activity} from "../documents/service.js";
 import {id,quantity,amount,name} from "./validation.js";
 const router=Router();
+router.get("/customer-pricing",async(req,res)=>res.json({data:await Product.find({organization:req.tenant,archived:false}).sort({name:1})}));
+router.patch("/customer-pricing/:id",writeAccess,async(req,res)=>{const body=z.object({retailerPrice:amount,wholesalePrice:amount,wholesaleMinimum:quantity}).strict().parse(req.body);const p=await Product.findOneAndUpdate({_id:id.parse(req.params.id),organization:req.tenant,archived:false},{$set:body},{new:true,runValidators:true});assert(p,404,"Product not found");await activity(req,`Updated retailer and wholesaler pricing for ${p.name}`);res.json({data:p});});
 export function productUnits(p){
   if(p.sellingUnits?.length)return p.sellingUnits.filter(u=>u.sellable!==false);
   if(p.referenceCatalogue?.options?.length)return [{code:p.unit,label:p.unit,factor:1,sellable:true,fractional:["kg","g","litre"].includes(p.unit),price:p.price},...p.referenceCatalogue.options.map(u=>({code:u.label,label:u.label,factor:u.factor,sellable:u.factor!=null,fractional:["kg","g","litre"].includes(u.label)}))];
@@ -16,6 +18,7 @@ export function productUnits(p){
 export async function pricedLine(tenant,p,contact,input,when,session,customerId,portal=false){
   const {sellingPrice}=await import("./pricing.js");
   const base=await sellingPrice(tenant,p,contact,when,session);
+  const customer=customerId?await Contact.findOne({_id:customerId,organization:tenant,kind:"customer"}).session(session):null;
   const selected=productUnits(p).find(u=>u.code===(input.salesUnit||p.unit));
   assert(selected,400,"Choose a sellable unit for this product");
   const entered=input.quantity;
@@ -24,10 +27,12 @@ export async function pricedLine(tenant,p,contact,input,when,session,customerId,
   const normalized=Math.round(entered*factor*1000)/1000;
   assert(normalized>0 && Math.abs(normalized-entered*factor)<0.000001,400,"Converted stock quantity supports three decimals");
   const agreed=customerId?await AgreedPrice.findOne({organization:tenant,product:p._id,customer:customerId,unit:selected.code}).session(session):null;
+  const tierPrice=customer?.customerType==="wholesaler"?(selected.wholesalePrice??(p.wholesalePrice==null?undefined:Math.round(p.wholesalePrice*factor))):(customer?.customerType==="retailer"?(selected.retailerPrice??(p.retailerPrice==null?undefined:Math.round(p.retailerPrice*factor))):undefined);
   let enteredPrice=Math.round(base*factor),priceSource="catalogue";
   const rulePrice=base!==p.price;
-  if(rulePrice)priceSource="price-rule";
-  else if(agreed){enteredPrice=agreed.price;priceSource="agreed";}
+  if(agreed){enteredPrice=agreed.price;priceSource="agreed";}
+  else if(rulePrice)priceSource="price-rule";
+  else if(tierPrice!=null){enteredPrice=tierPrice;priceSource=customer.customerType;}
   else if(selected.autoPrice){const org=await Organization.findById(tenant).session(session);enteredPrice=Math.round((p.loadedCost??p.cost)*factor*(1+(org.defaultMarkup??25)/100));priceSource="auto";}
   else if(selected.price!=null){enteredPrice=selected.price;priceSource="pinned";}
   if(input.manualPrice!=null){assert(!portal,403,"Customers cannot override agreed prices");enteredPrice=input.manualPrice;priceSource="custom";}

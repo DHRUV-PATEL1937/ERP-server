@@ -73,6 +73,9 @@ export const Product = mongoose.model(
       shelfLifeDays: { type: Number, min: 0 },
       competitor: { price: Number, source: String, date: Date, notes: String },
       sellingUnits: [{code:String,label:String,factor:Number,price:Number,autoPrice:Boolean,sellable:Boolean,fractional:Boolean,_id:false}],
+      retailerPrice: { type: Number, min: 0 },
+      wholesalePrice: { type: Number, min: 0 },
+      wholesaleMinimum: { type: Number, min: 1, default: 1 },
       taxRate: { type: Number, enum: [0, 10], default: 0 },
       currency: { type: String, enum: ["INR", "USD", "AUD", "GBP", "EUR"] },
       reorderLevel: { type: Number, min: 0, default: 10 },
@@ -96,6 +99,7 @@ export const Contact = mongoose.model(
     {
       ...base,
       kind: { type: String, enum: ["customer", "supplier"], required: true },
+      customerType: { type: String, enum: ["retailer", "wholesaler"], default: "retailer" },
       email: String,
       phone: String,
       address: String,
