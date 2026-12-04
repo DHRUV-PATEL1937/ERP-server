@@ -13,11 +13,14 @@ export const quantity = z
     "Use at most three decimal places",
   );
 export const schemas = {
-  categories: z.object({ name, description: notes }).strict(),
+  categories: z.object({ name, description: notes, sortOrder:z.number().int().min(0).max(100000).default(0) }).strict(),
   "supplier-offers": z
     .object({
       product: id,
       supplier: id,
+      desk:id.optional(),
+      effectiveFrom:date.optional(),
+      packLabel:z.string().max(100).default(""),
       price: amount,
       packQuantity: quantity.default(1),
       minimumQuantity: quantity.default(1),

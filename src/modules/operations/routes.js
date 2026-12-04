@@ -8,7 +8,7 @@ import {
   Movement,
   User,
 } from "../../models/index.js";
-import { Batch, Ledger } from "../../models/operations.js";
+import { Batch, Ledger, SupplierDesk } from "../../models/operations.js";
 import { writeAccess } from "../../middleware/auth.js";
 import { assert } from "../../utils/errors.js";
 import { schemas, id, amount, quantity, notes, date } from "./validation.js";
@@ -36,11 +36,13 @@ async function labels(tenant, rows) {
       r.customer,
       r.supplier,
       r.employee,
+      r.desk,
       ...(r.lines || []).map((l) => l.product),
     ].filter(Boolean),
   );
   const { Employee } = await import("../../models/operations.js");
   const records = [
+    ...(await SupplierDesk.find({organization:tenant,_id:{$in:ids}}).select("name")),
     ...(await Product.find({ organization: tenant, _id: { $in: ids } }).select(
       "name unit",
     )),
@@ -54,7 +56,7 @@ async function labels(tenant, rows) {
   const map = new Map(records.map((r) => [String(r._id), r]));
   return rows.map((r) => {
     const row = r.toObject ? r.toObject() : r;
-    for (const key of ["product", "customer", "supplier", "employee"])
+    for (const key of ["product", "customer", "supplier", "employee", "desk"])
       if (row[key])
         row[`${key}Name`] =
           map.get(String(row[key]))?.name || "Archived record";

@@ -5,6 +5,7 @@ import bcrypt from "bcryptjs";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { createApp } from "../src/app.js";
+import { DeliveryRun } from "../src/models/operations.js";
 import {
   Organization,
   User,
@@ -437,6 +438,53 @@ describe("connected operational workflows", () => {
     expect((await Product.findById(p._id)).stock).toBe(4);
     const detail = await request(app).get(`/api/v1/documents/${bill.body.data._id}`).set(auth(token));
     expect(detail.body.data.sourceNumber).toBe(po.number);
+  });
+  it("records partial deliveries and bills each delivery run only once", async () => {
+    const p=(await post("/products",{name:"Delivery billing test",sku:"DEL-BILL",price:1250,cost:500})).body.data;
+    const billCustomer=(await post("/customers",{name:"Weekly billing test customer"})).body.data;
+    const po=(await post("/purchase-orders",{contact:supplier._id,lines:[{product:p._id,quantity:5}]})).body.data;
+    await post(`/documents/${po._id}/transition`,{action:"confirmed"});
+    await post(`/documents/${po._id}/receive`,{lines:[{product:p._id,quantity:5}]});
+    const order=(await post("/orders",{contact:billCustomer._id,deliveryDate:new Date().toISOString(),lines:[{product:p._id,quantity:5}]})).body.data;
+    await post(`/documents/${order._id}/transition`,{action:"confirmed"});
+    const delivered=await post(`/documents/${order._id}/deliver`,{lines:[{product:p._id,quantity:2}]},token,"partial-delivery-test");
+    expect(delivered.status).toBe(200);
+    expect(delivered.body.data.lines[0]).toMatchObject({quantity:2,enteredQuantity:2,enteredPrice:1250});
+    expect((await Document.findById(order._id)).status).toBe("part-delivered");
+    expect((await Product.findById(p._id)).stock).toBe(3);
+    const today=new Date().toISOString().slice(0,10),dow=new Date(`${today}T12:00:00Z`).getUTCDay(),week=new Date(Date.parse(`${today}T12:00:00Z`)-((dow+6)%7)*86400000).toISOString().slice(0,10);
+    const unbilled=await request(app).get(`/api/v1/billing/weekly?week=${week}`).set(auth(token));
+    expect(unbilled.body.data.clients.some(c=>String(c.customer)===String(billCustomer._id))).toBe(true);
+    const bill=await post("/billing/weekly",{week,customers:[String(billCustomer._id)]},token,"weekly-bill-test");
+    expect(bill.status).toBe(200);
+    expect(bill.body.data).toHaveLength(1);
+    expect(bill.body.data[0].total).toBe(2500);
+    expect(bill.body.data[0].deliveryRuns).toHaveLength(1);
+    expect((await post("/billing/weekly",{week,customers:[String(billCustomer._id)]},token,"weekly-bill-test")).body.data[0]._id).toBe(bill.body.data[0]._id);
+    expect((await post(`/documents/${bill.body.data[0]._id}/void`,{reason:"Correct the test invoice"})).status).toBe(200);
+    const run=await DeliveryRun.findById(delivered.body.data._id);
+    expect(run.invoice).toBeUndefined();
+    expect((await post(`/deliveries/${run._id}/reverse`,{reason:"Test reversal"})).status).toBe(200);
+    expect((await Product.findById(p._id)).stock).toBe(5);
+    expect((await Document.findById(order._id)).status).toBe("confirmed");
+    expect((await post(`/deliveries/${run._id}/reverse`,{reason:"Test reversal"})).status).toBe(200);
+    expect((await Product.findById(p._id)).stock).toBe(5);
+  });
+  it("corrects supplier-confirmed receipt prices and reverses an unused receipt safely", async () => {
+    const p=(await post("/products",{name:"Receipt correction test",sku:"RECEIPT-PRICE",price:900,cost:200})).body.data;
+    const po=(await post("/purchase-orders",{contact:supplier._id,lines:[{product:p._id,quantity:3}]})).body.data;
+    await post(`/documents/${po._id}/transition`,{action:"confirmed"});
+    await post(`/documents/${po._id}/receive`,{lines:[{product:p._id,quantity:3}]});
+    const fixed=await post(`/documents/${po._id}/received-prices`,{lines:[{product:String(p._id),price:350}]},token,"receipt-price-test");
+    expect(fixed.status).toBe(200);
+    expect(fixed.body.data.lines[0].price).toBe(350);
+    expect((await Product.findById(p._id)).cost).toBe(350);
+    expect((await post(`/documents/${po._id}/received-prices`,{lines:[{product:String(p._id),price:350}]},token,"receipt-price-test")).status).toBe(200);
+    expect((await post(`/documents/${po._id}/undo-receipt`,{reason:"Supplier collection test"},token,"undo-receipt-test")).body.data.status).toBe("confirmed");
+    expect((await Product.findById(p._id)).stock).toBe(0);
+    expect((await Product.findById(p._id)).cost).toBe(200);
+    expect((await post(`/documents/${po._id}/undo-receipt`,{reason:"Supplier collection test"},token,"undo-receipt-test")).status).toBe(200);
+    expect((await Product.findById(p._id)).stock).toBe(0);
   });
   it("preserves document tax and business identity after settings and catalogue changes", async () => {
     const settings = {name:"Farm A",currency:"INR",locale:"en-IN",timezone:"Asia/Kolkata",legalName:"Original Farm Ltd",abn:"TEST-ABN",address:"Old address",documentTerms:"Original terms"};

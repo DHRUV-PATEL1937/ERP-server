@@ -1,7 +1,7 @@
 import { Batch } from "../../models/operations.js";
 import { assert } from "../../utils/errors.js";
 export const roundQuantity = (v) => Math.round(v * 1000) / 1000;
-export async function consumeBatches(tenant, product, quantity, session) {
+export async function consumeBatches(tenant, product, quantity, session, capture = []) {
   const batches = await Batch.find({
     organization: tenant,
     product: product._id,
@@ -25,6 +25,7 @@ export async function consumeBatches(tenant, product, quantity, session) {
     const take = Math.min(needed, batch.remaining);
     if (!take) break;
     batch.remaining = roundQuantity(batch.remaining - take);
+    capture.push({product:product._id,batch:batch._id,quantity:take});
     await batch.save({ session });
     cost += Math.round(take * batch.cost);
     needed = roundQuantity(needed - take);
@@ -35,5 +36,6 @@ export async function consumeBatches(tenant, product, quantity, session) {
     "Available unexpired batch stock is insufficient",
   );
   cost += Math.round(needed * product.cost);
+  if(needed)capture.push({product:product._id,quantity:needed});
   return cost;
 }

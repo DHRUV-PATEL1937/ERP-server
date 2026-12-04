@@ -30,6 +30,8 @@ import {
   expense,
 } from "../../validators/index.js";
 import { assert } from "../../utils/errors.js";
+import {Unit} from "../../models/operations.js";
+import {allocations} from "../operations/deliveries.js";
 import {
   createDocument,
   transition,
@@ -38,6 +40,10 @@ import {
   pay,
   completeReceipt,
 } from "../documents/service.js";
+import {locked} from "../operations/service.js";
+import {activity} from "../documents/service.js";
+import {totalFor} from "../documents/service.js";
+import {createHash} from "node:crypto";
 const router = Router();
 const output = (res, data) => res.json({ data });
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -67,6 +73,7 @@ async function list(req, res, model, extra = {}) {
     filter.category = z.string().max(100).parse(req.query.category);
   if (req.query.lowStock === "true" && model === Product)
     filter.$expr = { $lte: ["$stock", "$reorderLevel"] };
+  if(req.query.inStock==='true' && model===Product)filter.stock={$gt:0};
   const sortFields = [
     "createdAt",
     "name",
@@ -96,8 +103,9 @@ async function list(req, res, model, extra = {}) {
       .limit(limit),
     model.countDocuments(filter),
   ]);
+  const allocated=model===Product?await allocations(req.tenant):null;
   res.json({
-    data,
+    data:allocated?data.map(p=>({...p.toObject(),allocated:allocated.get(String(p._id))||0,available:Math.round((p.stock-(allocated.get(String(p._id))||0))*1000)/1000})):data,
     meta: { page, limit, total, pages: Math.ceil(total / limit) },
   });
 }
@@ -110,7 +118,9 @@ for (const [path, model, schema, extra] of [
   router.get(`/${path}`, (req, res) =>
     list(req, res, model, { ...extra, archived: false }),
   );
-  router.post(`/${path}`, writeAccess, validate(schema), async (req, res) =>
+  router.post(`/${path}`, writeAccess, validate(schema), async (req, res) => {
+    if(model===Product && !["kg","g","piece","bunch","box","bag","pack","punnet"].includes(req.body.unit))assert(await Unit.exists({organization:req.tenant,code:req.body.unit,archived:false}),400,"Create this stock unit in Settings first");
+    return (
     res.status(201).json({
       data: await model.create({
         ...req.body,
@@ -120,13 +130,14 @@ for (const [path, model, schema, extra] of [
           ? { currency: (await Organization.findById(req.tenant)).currency }
           : {}),
       }),
-    }),
-  );
+    }));
+  });
   router.patch(
     `/${path}/:id`,
     writeAccess,
     validate(schema.partial()),
     async (req, res) => {
+      if(model===Product && req.body.unit){const current=await Product.findOne({_id:req.params.id,organization:req.tenant});assert(current,404,"Record not found");if(req.body.unit!==current.unit){assert(!current.stock && !await Document.exists({organization:req.tenant,"lines.product":current._id}),409,"Stock unit is locked once the product has stock or documents");assert(["kg","g","piece","bunch","box","bag","pack","punnet"].includes(req.body.unit)||await Unit.exists({organization:req.tenant,code:req.body.unit,archived:false}),400,"Create this stock unit first");}}
       const data = await model.findOneAndUpdate(
         { _id: req.params.id, organization: req.tenant, ...extra },
         { $set: req.body },
@@ -183,6 +194,31 @@ router.post("/documents/:id/transition", writeAccess, async (req, res) =>
 router.post("/documents/:id/receive", writeAccess, async (req, res) =>
   output(res, await receive(req)),
 );
+router.post("/documents/:id/received-prices",writeAccess,async(req,res)=>{
+  const body=z.object({lines:z.array(z.object({product:z.string().regex(/^[a-f\d]{24}$/i),price:z.number().int().min(0).max(100000000)}).strict()).min(1).max(100)}).strict().parse(req.body);
+  const key=req.get("Idempotency-Key");assert(key&&key.length<=100,400,"An Idempotency-Key is required");
+  const hash=createHash("sha256").update(JSON.stringify(body)).digest("hex");
+  const result=await locked(req,async session=>{
+    const previous=await Movement.findOne({organization:req.tenant,key:new RegExp(`^receipt-price:${key.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}:`)}).session(session);
+    const doc=await Document.findOne({_id:req.params.id,organization:req.tenant,kind:"purchase",status:{$in:["partial","received"]}}).session(session);
+    assert(doc,409,"Receive goods before setting supplier-confirmed prices");
+    if(previous){assert(String(previous.source)===String(doc._id)&&previous.requestHash===hash,409,"Price correction key already used");return doc;}
+    assert(!await Document.exists({organization:req.tenant,source:doc._id,kind:"vendor-invoice",status:{$ne:"cancelled"}}).session(session),409,"Void the supplier bill before changing received prices");
+    const seen=new Set();
+    for(const row of body.lines){assert(!seen.has(row.product),400,"Duplicate price row");seen.add(row.product);const line=doc.lines.find(l=>String(l.product)===row.product);assert(line&&line.received>0,400,"Price only products that were actually received");const old=line.price;line.price=row.price;line.priceHistory.push({price:row.price,date:new Date(),actor:req.user.name});await Batch.updateMany({organization:req.tenant,source:doc._id,product:line.product},{$set:{cost:row.price}},{session});const product=await Product.findOneAndUpdate({_id:line.product,organization:req.tenant},{$set:{cost:row.price}},{new:true,session});assert(product,404,"Product not found");await Movement.create([{organization:req.tenant,product:line.product,quantity:0,costAdjustment:Math.round((row.price-old)*line.received),currency:doc.currency,reason:`Supplier price corrected from ${old} to ${row.price} per ${line.unit}`,source:doc._id,key:`receipt-price:${key}:${line.product}`,requestHash:hash}],{session});}
+    doc.total=totalFor(doc.lines);doc.events.push({action:"received-prices-updated",actor:req.user.name,date:new Date(),note:"Updated supplier-confirmed buy costs for received quantities"});await doc.save({session});await activity(req,`Updated received supplier prices for ${doc.number}`,session);return doc;
+  });output(res,result);
+});
+router.post("/documents/:id/undo-receipt",writeAccess,async(req,res)=>{
+  const reason=z.string().trim().min(3).max(1000).parse(req.body.reason),key=req.get("Idempotency-Key");assert(key&&key.length<=100,400,"An Idempotency-Key is required");const hash=createHash("sha256").update(reason).digest("hex");
+  const result=await locked(req,async session=>{
+    const doc=await Document.findOne({_id:req.params.id,organization:req.tenant,kind:"purchase"}).session(session);assert(doc,404,"Purchase order not found");
+    const old=await Movement.findOne({organization:req.tenant,key:new RegExp(`^undo-receipt:${key.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}:`)}).session(session);if(old){assert(String(old.source)===String(doc._id)&&old.requestHash===hash,409,"Receipt reversal key already used");return doc;}
+    assert(["partial","received"].includes(doc.status),409,"There is no receipt to undo");assert(!await Document.exists({organization:req.tenant,source:doc._id,kind:"vendor-invoice",status:{$ne:"cancelled"}}).session(session),409,"Void the supplier bill before undoing the receipt");
+    for(const line of doc.lines.filter(l=>l.received>0)){const batches=await Batch.find({organization:req.tenant,source:doc._id,product:line.product,reversedAt:{$exists:false}}).session(session);assert(batches.reduce((n,b)=>n+b.quantity,0)===line.received&&batches.every(b=>b.remaining===b.quantity),409,`Received stock for ${line.name} has already been used`);const product=await Product.findOneAndUpdate({_id:line.product,organization:req.tenant,stock:{$gte:line.received}},[{$set:{stock:{$round:[{$subtract:["$stock",line.received]},3]}}}],{new:true,session});assert(product,409,"On-hand stock no longer covers this receipt");await Batch.updateMany({_id:{$in:batches.map(b=>b._id)},organization:req.tenant},{$set:{remaining:0,reversedAt:new Date(),reversalReason:reason}},{session});await Movement.create([{organization:req.tenant,product:line.product,quantity:-line.received,costTotal:Math.round(line.received*line.price),currency:doc.currency,reason:`Receipt reversed: ${reason}`,source:doc._id,key:`undo-receipt:${key}:${line.product}`,requestHash:hash}],{session});if(line.previousProductCost!=null)await Product.updateOne({_id:line.product,organization:req.tenant},{$set:{cost:line.previousProductCost}},{session});line.received=0;}
+    doc.status="confirmed";doc.receiptClosedAt=undefined;doc.receiptCloseReason=undefined;doc.events.push({action:"receipt-reversed",actor:req.user.name,date:new Date(),note:reason});await doc.save({session});await activity(req,`Receipt reversed for ${doc.number}: ${reason}`,session);return doc;
+  });output(res,result);
+});
 router.post("/documents/:id/complete-receipt", writeAccess, async (req, res) =>
   output(res, await completeReceipt(req)),
 );
@@ -192,6 +228,18 @@ router.post("/documents/:id/invoice", writeAccess, async (req, res) =>
 router.post("/documents/:id/pay", writeAccess, async (req, res) =>
   output(res, await pay(req)),
 );
+router.post("/documents/:id/payment-corrections", writeAccess, async (req,res) => {
+  const body=z.object({amount:z.number().int().positive().max(100000000),reason:z.string().trim().min(3).max(1000)}).strict().parse(req.body);
+  const key=req.get("Idempotency-Key");assert(key&&key.length<=100,400,"An Idempotency-Key is required");
+  const payment=await locked(req,async session=>{
+    const prior=await Payment.findOne({organization:req.tenant,key}).session(session);
+    if(prior){assert(String(prior.invoice)===req.params.id&&prior.amount===-body.amount,409,"Correction key already used");return prior;}
+    const invoice=await Document.findOne({_id:req.params.id,organization:req.tenant,kind:{ $in:["invoice","vendor-invoice"]},status:{ $in:["issued","partial","paid","confirmed"]}}).session(session);
+    assert(invoice&&body.amount<=invoice.paid,409,"Correction exceeds recorded payments");
+    const [entry]=await Payment.create([{organization:req.tenant,invoice:invoice._id,amount:-body.amount,currency:invoice.currency,method:"other",receivedAt:new Date(),reference:"Correction",notes:body.reason,key}],{session});
+    invoice.paid-=body.amount;invoice.status=invoice.paid===invoice.total?"paid":invoice.paid>0?"partial":"issued";invoice.events.push({action:"payment-corrected",actor:req.user.name,date:new Date(),note:body.reason});await invoice.save({session});await activity(req,`Payment corrected for ${invoice.number}: ${body.reason}`,session);return entry;
+  });output(res,payment);
+});
 router.get("/inventory", async (req, res) =>
   list(req, res, Product, { archived: false }),
 );
@@ -214,7 +262,7 @@ router.get("/orders-demand", async (req, res) => {
     ...filter,
     organization: req.tenant,
     kind: "order",
-    status: { $in: ["draft", "confirmed"] },
+    status: { $in: ["draft", "confirmed", "part-delivered"] },
   });
   const groups = new Map();
   for (const order of orders)
@@ -228,7 +276,7 @@ router.get("/orders-demand", async (req, res) => {
         draft: 0,
         orders: [],
       };
-      row[order.status === "confirmed" ? "confirmed" : "draft"] += l.quantity;
+      row[order.status === "draft" ? "draft" : "confirmed"] += Math.max(0,l.quantity-(l.delivered||0)-(l.writtenOff||0));
       row.orders.push({ id: order._id, number: order.number });
       groups.set(key, row);
     }

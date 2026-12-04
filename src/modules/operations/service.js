@@ -1,4 +1,4 @@
-import { randomUUID, createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   Product,
   Contact,
@@ -20,11 +20,19 @@ import {
   PayRate,
   Timesheet,
   Article,
+  SupplierDesk,
+  OfferPrice,
 } from "../../models/operations.js";
 import { assert } from "../../utils/errors.js";
 import { transaction, activity, totalFor, identityFor, contactFor } from "../documents/service.js";
 import { sellingPrice } from "./pricing.js";
 import { roundQuantity } from "./stock.js";
+import { nextNumber } from "./calendar.js";
+
+async function offerPriceAt(offer,date,session){
+  const historical=await OfferPrice.findOne({organization:offer.organization,offer:offer._id,effectiveFrom:{$lte:date}}).sort({effectiveFrom:-1,createdAt:-1}).session(session);
+  return historical?.price??offer.price;
+}
 
 export const resources = {
   categories: Category,
@@ -109,6 +117,7 @@ export async function saveResource(req, path, id) {
       await reference(Contact, req.tenant, data.supplier, session, {
         kind: "supplier",
       });
+    if(data.desk)await reference(SupplierDesk,req.tenant,data.desk,session,{supplier:data.supplier});
     if (data.customer)
       await reference(Contact, req.tenant, data.customer, session, {
         kind: "customer",
@@ -206,6 +215,7 @@ export async function saveResource(req, path, id) {
       ? Object.assign(current, data)
       : new Model({ ...data, organization: req.tenant });
     await record.save({ session });
+    if(path === "supplier-offers")await OfferPrice.create([{organization:req.tenant,offer:record._id,price:record.price,effectiveFrom:data.effectiveFrom||new Date(),actor:req.user.name}],{session});
     await activity(
       req,
       `${current ? "Updated" : "Created"} ${path}: ${record.name || record._id}`,
@@ -224,7 +234,7 @@ export async function windowDemand(req, id, session) {
   const orders = await Document.find({
     organization: req.tenant,
     kind: "order",
-    status: "confirmed",
+    status: {$in:["confirmed","part-delivered"]},
     $or: [
       { deliveryDate: { $gte: window.start, $lte: window.end } },
       {
@@ -244,7 +254,7 @@ export async function windowDemand(req, id, session) {
         demand: 0,
         orders: [],
       };
-      row.demand = roundQuantity(row.demand + line.quantity);
+      row.demand = roundQuantity(row.demand + Math.max(0,line.quantity-(line.delivered||0)-(line.writtenOff||0)));
       row.orders.push({ id: order._id, number: order.number });
       groups.set(key, row);
     }
@@ -319,14 +329,17 @@ export async function raisePurchases(req, id) {
         "Quantity must meet minimum order and pack multiple",
       );
       const p = await reference(Product, req.tenant, plan.product, session);
-      const key = String(supplier._id);
-      const group = groups.get(key) || { contact: supplier, lines: [] };
+      const desk=offer.desk?await reference(SupplierDesk,req.tenant,offer.desk,session,{supplier:supplier._id}):null;
+      const key = `${supplier._id}:${desk?._id || "main"}`;
+      const group = groups.get(key) || { contact: supplier, desk, lines: [] };
       group.lines.push({
         product: p._id,
         name: p.name,
         unit: p.unit,
         quantity: plan.quantity,
-        price: offer.price,
+        price: await offerPriceAt(offer,window.start,session),
+        packQuantity:offer.packQuantity,
+        packLabel:offer.packLabel,
         taxRate: p.taxRate ?? 0,
       });
       groups.set(key, group);
@@ -339,9 +352,11 @@ export async function raisePurchases(req, id) {
           {
             organization: req.tenant,
             kind: "purchase",
-            number: `PO-${randomUUID().slice(0, 8).toUpperCase()}`,
+            number: await nextNumber("purchase",req.tenant,new Date(),session),
             contact: group.contact._id,
             contactName: group.contact.name,
+            supplierDesk:group.desk?._id,
+            supplierDeskName:group.desk?.name,
             printContact: contactFor(group.contact),
             printIdentity: identityFor(await Organization.findById(req.tenant).session(session)),
             lines: group.lines,
@@ -351,7 +366,7 @@ export async function raisePurchases(req, id) {
             date: new Date(),
             deliveryDate: window.start,
             buyingWindow: window._id,
-            requestKey: `window:${id}:${group.contact._id}`,
+            requestKey: `window:${id}:${group.contact._id}:${group.desk?._id || "main"}`,
           },
         ],
         { session },
@@ -527,7 +542,7 @@ export async function generateRecurring(req, id) {
         {
           organization: req.tenant,
           kind: "order",
-          number: `ORD-${randomUUID().slice(0, 8).toUpperCase()}`,
+          number: await nextNumber("order",req.tenant,new Date(),session),
           contact: customer._id,
           contactName: customer.name,
           lines,

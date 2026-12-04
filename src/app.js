@@ -1,6 +1,9 @@
 import images from "./modules/operations/images.js";
 import records from "./modules/operations/records.js";
 import operations from "./modules/operations/routes.js";
+import catalogue from "./modules/operations/catalogue.js";
+import deliveries from "./modules/operations/deliveries.js";
+import billing from "./modules/operations/billing.js";
 import express from "express";
 import helmet from "helmet";
 import cors from "cors";
@@ -46,7 +49,7 @@ export function createApp() {
   app.use("/api/v1/public", publicRoutes);
   app.use("/api/v1/submissions", submissionsAdmin);
   app.use("/api/v1/customers", customerAdmin);
-  app.use("/api/v1", authenticate, images, records, operations, resources);
+  app.use("/api/v1", authenticate, deliveries, billing, catalogue, images, records, operations, resources);
   app.use((req, res) =>
     res.status(404).json({ error: { message: "Endpoint not found" } }),
   );

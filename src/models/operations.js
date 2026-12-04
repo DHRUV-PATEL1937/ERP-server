@@ -13,7 +13,7 @@ const named = {
 const currency = { type: String, enum: ["INR", "USD", "AUD", "GBP", "EUR"] };
 export const Category = mongoose.model(
   "Category",
-  new Schema({ ...named, description: String }, options).index(
+  new Schema({ ...named, description: String, sortOrder: {type:Number,default:0} }, options).index(
     { organization: 1, name: 1 },
     { unique: true },
   ),
@@ -25,6 +25,9 @@ export const Offer = mongoose.model(
       ...tenant,
       product: ref,
       supplier: ref,
+      desk: Schema.Types.ObjectId,
+      effectiveFrom: Date,
+      packLabel: String,
       price: { type: Number, min: 0, required: true },
       currency,
       packQuantity: { type: Number, min: 0.001, default: 1 },
@@ -34,8 +37,24 @@ export const Offer = mongoose.model(
       archived: { type: Boolean, default: false },
     },
     options,
-  ).index({ organization: 1, product: 1, supplier: 1 }, { unique: true }),
+  ).index({ organization: 1, product: 1, supplier: 1, desk: 1 }, { unique: true }),
 );
+export const SupplierDesk = mongoose.model("SupplierDesk", new Schema({
+  ...named, supplier:ref, phone:String, email:String, bay:String, notes:String,
+  contacts:[{name:String,role:String,phone:String,email:String,callFirst:Boolean,_id:false}],
+},options));
+export const Unit = mongoose.model("Unit",new Schema({...named,code:{type:String,required:true},fractional:{type:Boolean,default:false}},options).index({organization:1,code:1},{unique:true}));
+export const OfferPrice = mongoose.model("OfferPrice",new Schema({...tenant,offer:ref,price:Number,effectiveFrom:Date,actor:String},options));
+export const DeliveryRun=mongoose.model("DeliveryRun",new Schema({...tenant,
+  order:ref,contact:ref,contactName:String,number:String,date:Date,actor:String,notes:String,currency,
+  lines:[{product:ref,name:String,unit:String,quantity:Number,price:Number,enteredQuantity:Number,enteredPrice:Number,unitFactor:Number,salesUnit:String,taxRate:Number,costTotal:Number,priceSource:String,_id:false}],
+  priceHistory:[{product:Schema.Types.ObjectId,unit:String,price:Number,source:String,actor:String,date:Date,_id:false}],
+  priceActions:[{key:String,hash:String,_id:false}],
+  consumptions:[{product:ref,batch:Schema.Types.ObjectId,quantity:Number,_id:false}],
+  departedAt:Date,reversedAt:Date,reversalReason:String,invoice:Schema.Types.ObjectId,
+  key:{type:String,required:true},requestHash:String,
+},options).index({organization:1,key:1},{unique:true}));
+export const AgreedPrice=mongoose.model('AgreedPrice',new Schema({...tenant,product:ref,customer:ref,unit:String,price:Number,actor:String,history:[{price:Number,date:Date,actor:String,_id:false}]},options).index({organization:1,product:1,customer:1,unit:1},{unique:true}));
 export const BuyingWindow = mongoose.model(
   "BuyingWindow",
   new Schema(
@@ -66,6 +85,8 @@ export const Batch = mongoose.model(
       bestBefore: Date,
       quantity: { type: Number, min: 0, required: true },
       remaining: { type: Number, min: 0, required: true },
+      reversedAt:Date,
+      reversalReason:String,
       cost: { type: Number, min: 0, required: true },
       currency,
       origin: String,

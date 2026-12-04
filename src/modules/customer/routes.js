@@ -7,6 +7,8 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { Contact, Organization, Product, Document } from "../../models/index.js";
 import { sellingPrice } from "../operations/pricing.js";
+import { productUnits } from "../operations/catalogue.js";
+import { AgreedPrice } from "../../models/operations.js";
 import { createDocument } from "../documents/service.js";
 import { assert } from "../../utils/errors.js";
 import { authenticate, writeAccess } from "../../middleware/auth.js";
@@ -15,15 +17,15 @@ import { activity, transition } from "../documents/service.js";
 
 const digest = code => createHmac("sha256", process.env.JWT_SECRET).update(code.trim().toUpperCase()).digest("hex");
 const id = z.string().regex(/^[a-f\d]{24}$/i);
-const savedLine = z.object({ product: id, quantity: z.number().positive().max(1000000).refine(v => Math.abs(v * 1000 - Math.round(v * 1000)) < 0.00001, "Use at most three decimal places") }).strict();
-const SavedOrder = mongoose.model("CustomerSavedOrder", new mongoose.Schema({ organization: mongoose.Schema.Types.ObjectId, customer: mongoose.Schema.Types.ObjectId, name: String, lines: [{ product: mongoose.Schema.Types.ObjectId, quantity: Number, _id: false }] }, { timestamps: true, strict: "throw" }));
+const savedLine = z.object({ product: id, quantity: z.number().positive().max(1000000).refine(v => Math.abs(v * 1000 - Math.round(v * 1000)) < 0.00001, "Use at most three decimal places"), salesUnit:z.string().max(30).optional() }).strict();
+const SavedOrder = mongoose.model("CustomerSavedOrder", new mongoose.Schema({ organization: mongoose.Schema.Types.ObjectId, customer: mongoose.Schema.Types.ObjectId, name: String, lines: [{ product: mongoose.Schema.Types.ObjectId, quantity: Number, salesUnit:String, _id: false }] }, { timestamps: true, strict: "throw" }));
 const identity = c => ({ id: c._id, name: c.name, email: c.email, showPrices: c.portalShowPrices !== false });
 const orgInfo = o => ({ name: o.name, currency: o.currency, locale: o.locale, timezone: o.timezone });
 const scope = req => ({ organization: req.tenant, contact: req.customer._id, $or: [{kind:{$in:["order","quote"]}},{kind:"invoice",status:{$nin:["draft","cancelled"]}}] });
 function visibleDocument(doc, customer) {
   const show = customer.portalShowPrices !== false || doc.kind === "invoice";
   return { _id: doc._id, number: doc.number, kind: doc.kind, status: doc.status, date: doc.date, dueDate: doc.dueDate, deliveryDate: doc.deliveryDate, currency: doc.currency,
-    ...(show ? { total: doc.total, paid: doc.paid } : {}), lines: doc.lines.map(l => ({ product: l.product, name: l.name, unit: l.unit, quantity: l.quantity, ...(show ? { price: l.price } : {}) })) };
+    ...(show ? { total: doc.total, paid: doc.paid } : {}), lines: doc.lines.map(l => ({ product: l.product, name: l.name, unit: l.salesUnit||l.unit, salesUnit:l.salesUnit||l.unit, quantity: l.enteredQuantity??l.quantity, ...(show ? { price: l.enteredPrice??l.price } : {}) })) };
 }
 
 const router = Router();
@@ -35,7 +37,7 @@ const customerAuth = async (req, _res, next) => {
     try { payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] }); }
     catch { assert(false, 401, "Session expired. Please sign in again."); }
     assert(payload.kind === "customer", 401, "Customer session required");
-    const customer = await Contact.findOne({ _id: payload.sub, kind: "customer", archived: false });
+    const customer = await Contact.findOne({ _id: payload.sub, kind: "customer", archived: false }).select("+portalCodeDigest");
     assert(customer?.portalEnabled && customer.portalSessionVersion === payload.version, 401, "Session is no longer valid");
     req.customer = customer;
     req.tenant = customer.organization;
@@ -54,25 +56,36 @@ router.post("/login", rateLimit({ windowMs: 900000, limit: 15, message: { error:
 
 router.get("/me", customerAuth, async (req, res) => res.json({ data: { customer: identity(req.customer), organization: orgInfo(await Organization.findById(req.tenant)) } }));
 
+router.post("/change-code",customerAuth,async(req,res)=>{
+  const body=z.object({currentCode:z.string().trim().min(6).max(12),newCode:z.string().trim().min(6).max(12).regex(/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z\d]+$/),repeatCode:z.string().trim().min(6).max(12)}).strict().parse(req.body);
+  assert(req.customer.portalCodeDigest&&digest(body.currentCode)===req.customer.portalCodeDigest,401,"Current code was not recognised");assert(body.newCode===body.repeatCode,400,"The new codes do not match");assert(body.newCode.toLowerCase()!==req.customer.name.toLowerCase(),400,"Choose a code different from the business name");
+  req.customer.portalCodeDigest=digest(body.newCode);req.customer.portalSessionVersion+=1;await req.customer.save();res.json({data:{ok:true}});
+});
+
 router.get("/catalog", customerAuth, async (req, res) => {
   const products = await Product.find({
     organization: req.tenant, archived: false, portalVisible: { $ne: false },
   }).sort({ "referenceCatalogue.position": 1, name: 1 });
   const date = req.query.deliveryDate ? new Date(z.string().datetime().parse(req.query.deliveryDate)) : new Date();
   const org = await Organization.findById(req.tenant);
-  const data = await Promise.all(products.map(async (p) => ({
+  const data = await Promise.all(products.map(async (p) => {
+    const basePrice=await sellingPrice(req.tenant,p,req.customer._id,date);
+    const unitOptions=await Promise.all(productUnits(p).map(async u=>{
+      const agreed=await AgreedPrice.findOne({organization:req.tenant,product:p._id,customer:req.customer._id,unit:u.code});
+      const price=basePrice!==p.price?Math.round(basePrice*u.factor):agreed?.price??(u.autoPrice?Math.round((p.loadedCost??p.cost)*u.factor*(1+(org.defaultMarkup??25)/100)):u.price??Math.round(p.price*u.factor));
+      return {code:u.code,label:u.label,factor:u.factor,fractional:u.fractional,...(req.customer.portalShowPrices!==false?{price}:{})};
+    }));
+    return ({
     id: p._id,
     name: p.name,
     sku: p.sku,
     unit: p.unit,
     category: p.category,
-    ...(p.referenceCatalogue?.position != null
-      ? { referenceSample: true, unitOptions: p.referenceCatalogue.options }
-      : {}),
+    unitOptions,
     ...(req.customer.portalShowPrices !== false
-      ? { price: await sellingPrice(req.tenant, p, req.customer._id, date), currency: org.currency }
+      ? { price: basePrice, currency: org.currency }
       : {}),
-  })));
+  });}));
   res.json({ data });
 });
 

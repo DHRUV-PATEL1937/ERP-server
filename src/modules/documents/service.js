@@ -1,6 +1,10 @@
 import { Batch } from "../../models/operations.js";
 import { consumeBatches } from "../operations/stock.js";
 import { sellingPrice } from "../operations/pricing.js";
+import { pricedLine } from "../operations/catalogue.js";
+import { SupplierDesk, DeliveryRun } from "../../models/operations.js";
+import { nextNumber } from "../operations/calendar.js";
+import { z } from "zod";
 import mongoose from "mongoose";
 import { randomUUID, createHash } from "node:crypto";
 import {
@@ -16,7 +20,7 @@ import { assert } from "../../utils/errors.js";
 export const totalFor = (lines) => {
   const total = lines.reduce(
     (sum, l) =>
-      sum + Math.round((l.price * Math.round(l.quantity * 1000)) / 1000),
+      sum + Math.round(l.enteredPrice!=null && l.enteredQuantity!=null ? l.enteredPrice*l.enteredQuantity : (l.price * Math.round(l.quantity * 1000)) / 1000),
     0,
   );
   assert(
@@ -96,6 +100,10 @@ export async function createDocument(req, kind) {
             new Date(req.body.deliveryDate || req.body.date || Date.now()),
             session,
           );
+      if(!["purchase","vendor-invoice"].includes(kind)){
+        lines.push(await pricedLine(req.tenant,p,contact._id,l,new Date(req.body.deliveryDate||req.body.date||Date.now()),session,contact._id,Boolean(req.customer)));
+        continue;
+      }
       lines.push({
         product: p._id,
         name: p.name,
@@ -105,12 +113,16 @@ export async function createDocument(req, kind) {
         taxRate: p.taxRate ?? 0,
       });
     }
+    let desk;
+    if(req.body.supplierDesk){assert(kind==="purchase",400,"Only purchase orders have supplier desks");desk=await SupplierDesk.findOne({_id:req.body.supplierDesk,organization:req.tenant,supplier:contact._id,archived:false}).session(session);assert(desk,400,"Choose an active desk for this supplier");}
     const data = {
       organization: req.tenant,
       kind,
-      number: `${kind.toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`,
+      number: await nextNumber(kind,req.tenant,new Date(req.body.date||Date.now()),session),
       contact: contact._id,
       contactName: contact.name,
+      supplierDesk:desk?._id,
+      supplierDeskName:desk?.name,
       lines,
       currency: organization.currency,
       total: totalFor(lines),
@@ -118,8 +130,10 @@ export async function createDocument(req, kind) {
       dueDate: req.body.dueDate,
       deliveryDate: req.body.deliveryDate || req.body.date || new Date(),
       notes: req.body.notes,
+      clientNotes:req.body.clientNotes,
       printIdentity: identityFor(organization),
       printContact: contactFor(contact),
+      events:[{action:"created",actor:req.user.name,date:new Date()}],
       requestKey: key,
       requestHash,
     };
@@ -161,6 +175,7 @@ export async function transition(req) {
       409,
       "Issued invoices cannot be changed",
     );
+    const consumptions=[];
     if (action === "fulfilled") {
       assert(doc.kind === "order", 409, "Only orders can be fulfilled");
       for (const l of doc.lines) {
@@ -180,7 +195,8 @@ export async function transition(req) {
           { session, new: true },
         );
         assert(p, 409, `Insufficient stock for ${l.name}`);
-        l.costTotal = await consumeBatches(req.tenant, p, l.quantity, session);
+        l.costTotal = await consumeBatches(req.tenant, p, l.quantity, session,consumptions);
+        l.delivered=l.quantity;
         await Movement.create(
           [
             {
@@ -196,8 +212,9 @@ export async function transition(req) {
         );
       }
     }
-    if (action === "fulfilled") doc.fulfilledAt = new Date();
+    if (action === "fulfilled") {doc.fulfilledAt = new Date();const org=await Organization.findById(req.tenant).session(session);await DeliveryRun.create([{organization:req.tenant,order:doc._id,contact:doc.contact,contactName:doc.contactName,number:`DEL-${randomUUID().slice(0,8)}`,date:new Date(),actor:req.user.name,currency:org.currency,lines:doc.lines.toObject().map(l=>({product:l.product,name:l.name,unit:l.unit,quantity:l.quantity,price:l.price,enteredQuantity:l.enteredQuantity??l.quantity,enteredPrice:l.enteredPrice??Math.round(l.price*l.quantity),unitFactor:l.unitFactor??1,salesUnit:l.salesUnit||l.unit,priceSource:l.priceSource,taxRate:l.taxRate,costTotal:l.costTotal})),consumptions,key:`fulfill:${doc._id}`}],{session});}
     doc.status = action;
+    doc.events.push({action,actor:req.user.name,date:new Date()});
     await doc.save({ session });
     await activity(req, `${doc.number}: ${action}`, session);
     return doc;
@@ -282,6 +299,9 @@ export async function receive(req) {
         ],
         { session },
       );
+      const existingProduct=await Product.findOne({_id:l.product,organization:req.tenant}).session(session);assert(existingProduct,404,"Product not found");if(l.previousProductCost==null)l.previousProductCost=existingProduct.cost;
+      await Product.updateOne({_id:l.product,organization:req.tenant},{$set:{cost:l.price}},{session});
+      const landedCost=Math.round(row.quantity*l.price);
       await Product.updateOne(
         { _id: l.product, organization: req.tenant },
         [
@@ -299,6 +319,8 @@ export async function receive(req) {
             organization: req.tenant,
             product: l.product,
             quantity: row.quantity,
+            costTotal: landedCost,
+            currency:doc.currency,
             reason: "Goods receipt",
             source: doc._id,
             key: `receive:${key}`,
@@ -348,10 +370,14 @@ export async function invoice(req) {
       409,
       "Confirm the source first",
     );
-    const lines = source.lines.toObject().map(line => ({
+    const runs=source.kind==='order'?await DeliveryRun.find({organization:req.tenant,order:source._id,reversedAt:{$exists:false}}).session(session):[];
+    if(runs.length)assert(source.status==='fulfilled',409,'Finish deliveries before billing the whole order; use weekly billing for partial runs');
+    let lines = source.lines.toObject().map(line => ({
       ...line,
-      quantity: source.kind === "purchase" ? line.received : line.quantity,
+      quantity: source.kind === "purchase" ? line.received : runs.length?(line.delivered||0):line.quantity,
+      ...(runs.length?{enteredQuantity:(line.delivered||0)/(line.unitFactor||1)}:{}),
     })).filter(line => line.quantity > 0);
+    if(runs.length) lines=runs.flatMap(run=>run.lines.toObject().map(line=>({...line,received:0})));
     assert(lines.length, 409, "No received goods to bill");
     const organization = await Organization.findById(req.tenant).session(session);
     const contact = await Contact.findOne({ _id: source.contact, organization: req.tenant }).session(session);
@@ -360,7 +386,7 @@ export async function invoice(req) {
         {
           organization: req.tenant,
           kind,
-          number: `${kind.toUpperCase()}-${randomUUID().slice(0, 8)}`,
+          number: await nextNumber(kind,req.tenant,new Date(),session),
           contact: source.contact,
           contactName: source.contactName,
           lines,
@@ -378,6 +404,7 @@ export async function invoice(req) {
       { session },
     );
     await activity(req, `Created ${doc.number} from ${source.number}`, session);
+    if(runs.length)await DeliveryRun.updateMany({_id:{$in:runs.map(r=>r._id)},organization:req.tenant},{$set:{invoice:doc._id}},{session});
     return doc;
   });
 }
@@ -430,8 +457,9 @@ export async function pay(req) {
       400,
       "Payment exceeds outstanding balance",
     );
+    const meta=z.object({method:z.enum(["cash","credit","bank transfer","card","cheque","other"]).default("cash"),receivedAt:z.string().datetime().optional(),reference:z.string().max(200).default(""),notes:z.string().max(1000).default("")}).parse(req.body);
     const [payment] = await Payment.create(
-      [{ organization: req.tenant, invoice: doc._id, amount, currency: doc.currency, key }],
+      [{ organization: req.tenant, invoice: doc._id, amount, currency: doc.currency, key, method:meta.method, receivedAt:meta.receivedAt?new Date(meta.receivedAt):new Date(), reference:meta.reference, notes:meta.notes }],
       { session },
     );
     doc.paid += amount;

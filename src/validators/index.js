@@ -6,7 +6,9 @@ export const product = z
     name: text,
     sku: text,
     category: z.string().max(100).default("Vegetables"),
-    unit: z.enum(["kg", "g", "piece", "bunch", "box", "bag", "pack", "punnet"]).default("kg"),
+    unit: z.string().regex(/^[a-z][a-z0-9-]{0,29}$/).default("kg"),
+    familyName: z.string().trim().max(200).optional(),
+    grade: z.string().trim().max(100).optional(),
     price: money,
     cost: money.default(0),
     taxRate: z.union([z.literal(0), z.literal(10)]).default(0),
@@ -26,6 +28,7 @@ export const contact = z
 export const document = z
   .object({
     contact: z.string().regex(/^[a-f\d]{24}$/i),
+    supplierDesk: z.string().regex(/^[a-f\d]{24}$/i).optional(),
     lines: z
       .array(
         z
@@ -40,6 +43,8 @@ export const document = z
                 "Use at most three decimal places",
               ),
             price: money.optional(),
+            salesUnit: z.string().max(30).optional(),
+            manualPrice: money.optional(),
           })
           .strict(),
       )
@@ -48,6 +53,7 @@ export const document = z
     date: z.string().datetime().optional(),
     dueDate: z.string().datetime().optional(),
     deliveryDate: z.string().datetime().optional(),
+    clientNotes:z.string().max(2000).optional(),
     notes: z.string().max(2000).default(""),
   })
   .strict();

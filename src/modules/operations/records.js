@@ -7,7 +7,7 @@ import {
   Movement,
   Expense,
 } from "../../models/index.js";
-import { Batch, Offer, Employee, Category } from "../../models/operations.js";
+import { Batch, Offer, Employee, Category, SupplierDesk } from "../../models/operations.js";
 import { assert } from "../../utils/errors.js";
 import { writeAccess } from "../../middleware/auth.js";
 import { locked } from "./service.js";
@@ -26,6 +26,7 @@ router.get("/lookups", async (req, res) => {
     employees: Employee,
     categories: Category,
     invoices: Document,
+    "supplier-desks":SupplierDesk,
   };
   const model = lookup[req.query.resource];
   assert(model, 400, "Unknown lookup");
@@ -67,6 +68,7 @@ router.get("/lookups", async (req, res) => {
       unit: r.unit,
       price: r.price,
       cost: r.cost,
+      unitOptions:r.sellingUnits?.filter(u=>u.sellable!==false),
     })),
     meta: { page, total, pages: Math.ceil(total / 20) },
   });

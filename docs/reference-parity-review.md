@@ -4,6 +4,14 @@
 
 ## Finding
 
+> **Status update — 4 December 2026:** The table below remains the recorded reference reconnaissance baseline; its gap column must not be read as the current source snapshot. Current source now includes the following implementation pass. The list is still not a total-clone claim.
+
+Implemented after the baseline: customer-specific per-unit agreed pricing and unit-aware customer basket/saved-order lines; product selling-unit editor and supplier desk/range workflows; stock commitment-aware order worklists, order matrix, packing slips and driver delivery/pick-stock/recent-delivery pages; partial/extra/ad-hoc delivery runs with an audited reversal; supplier receipt actual-price correction and safe unused-receipt reversal; weekly delivery-run billing, client-week, invoice ageing, weekly delivery pricing, payment metadata/correction and invoice void; calendar-aware numbering and reporting; richer order notes, delivery details, line price provenance, and related-record navigation. The backend owns price, quantity, stock and money calculations; frontend inputs are not trusted as authoritative.
+
+Verified on 4 December 2026: frontend lint, 13 frontend tests, and production build pass; backend lint and 48 backend tests pass, including partial delivery → weekly bill → void → delivery reversal and supplier price correction → receipt reversal. This proves those exercised cases only.
+
+Meaningful remaining gaps: supplier SMS/email/Stripe connections and real payment callbacks need provider sandbox accounts; product family/grade hierarchy and spreadsheet preview/import are not complete; fine-grained permission bags/financial redaction are not complete; public trade application review/provisioning and several customer portal states remain partial; business settings and specialized vendor reliability/forecast analytics remain partial. These should remain marked incomplete until implemented and separately tested. Do not show a successful external send/payment when no provider confirms it.
+
 Harvest is a partial implementation, not a total clone. Matching a module name or rendering its list does not establish workflow parity. The live reference has important nested pages and business rules that our frontend and backend do not implement. This review supersedes any earlier statement that no meaningful reference omissions were found.
 
 Sources inspected through the browser in this pass:

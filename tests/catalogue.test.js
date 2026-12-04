@@ -1,0 +1,36 @@
+import {beforeAll,afterAll,it,expect} from "vitest";
+import {MongoMemoryReplSet} from "mongodb-memory-server";
+import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
+import request from "supertest";
+import {createApp} from "../src/app.js";
+import {Organization,User,Product,Document} from "../src/models/index.js";
+import {Offer,Unit} from "../src/models/operations.js";
+let db,app,token,other,p,customer,supplier;
+const post=(path,body,t=token)=>request(app).post('/api/v1'+path).set({Authorization:'Bearer '+t,'Idempotency-Key':crypto.randomUUID()}).send(body);
+const patch=(path,body)=>request(app).patch('/api/v1'+path).set({Authorization:'Bearer '+token}).send(body);
+beforeAll(async()=>{process.env.NODE_ENV='test';process.env.JWT_SECRET='catalogue-test-secret-more-than-thirty-two';db=await MongoMemoryReplSet.create({replSet:{count:1}});await mongoose.connect(db.getUri());app=createApp();const hash=await bcrypt.hash('Catalogue-Password-2026',4);for(const [email,set] of [['catalogue@farm.test',t=>token=t],['other@farm.test',t=>other=t]]){const org=await Organization.create({name:email});await User.create({name:'Test',email,organization:org._id,passwordHash:hash,role:'admin'});const r=await post('/auth/login',{email,password:'Catalogue-Password-2026'});set(r.body.data.token);}for(const m of [Offer,Unit,Product,Document])await m.init();p=(await post('/products',{name:'Capsicum Green',familyName:'Capsicum',grade:'Green',sku:'CG',unit:'kg',price:800,cost:400})).body.data;customer=(await post('/customers',{name:'Kitchen'})).body.data;supplier=(await post('/suppliers',{name:'Grower'})).body.data;},180000);
+afterAll(async()=>{await mongoose.disconnect();await db?.stop();});
+it('stores selling units, locks the base factor and prices packs in one stock unit',async()=>{
+ expect((await post('/units',{code:'carton',name:'Carton',fractional:false})).status).toBe(201);
+ const body={familyName:'Capsicum',grade:'Green',loadedCost:500,units:[{code:'kg',label:'kg',factor:1,price:800,fractional:true},{code:'carton',label:'8 kg carton',factor:8,price:6000,fractional:false}]};
+ expect((await patch('/catalogue/'+p._id,{...body,units:[{...body.units[0],factor:2}]})).status).toBe(400);
+ expect((await patch('/catalogue/'+p._id,body)).status).toBe(200);
+ const o=await post('/orders',{contact:customer._id,lines:[{product:p._id,quantity:2,salesUnit:'carton'}]});expect(o.status).toBe(201);expect(o.body.data.total).toBe(12000);expect(o.body.data.lines[0]).toMatchObject({quantity:16,enteredQuantity:2,salesUnit:'carton',enteredPrice:6000});
+ expect((await post('/orders',{contact:customer._id,lines:[{product:p._id,quantity:0.5,salesUnit:'carton'}]})).status).toBe(400);
+ expect((await patch('/products/'+p._id,{unit:'piece'})).status).toBe(409);
+ const foreign=await request(app).get('/api/v1/catalogue/'+p._id).set({Authorization:'Bearer '+other});expect(foreign.status).toBe(404);
+});
+it('isolates desk ranges and generates separate purchases for desks of one supplier',async()=>{
+ const a=(await post('/supplier-desks',{supplier:supplier._id,name:'Vegetables',phone:'test-only'})).body.data;
+ const b=(await post('/supplier-desks',{supplier:supplier._id,name:'Herbs'})).body.data;
+ expect((await post('/supplier-desks',{supplier:supplier._id,name:'Foreign'},other)).status).toBe(400);
+ const offerA=await post('/supplier-offers',{product:p._id,supplier:supplier._id,desk:a._id,price:400,packQuantity:1,minimumQuantity:1});expect(offerA.status).toBe(200);
+ const offerB=await post('/supplier-offers',{product:p._id,supplier:supplier._id,desk:b._id,price:450,packQuantity:1,minimumQuantity:1});expect(offerB.status).toBe(200);
+ const q=(await post('/products',{name:'Basil',sku:'BAS-DESK',unit:'kg',price:900,cost:300})).body.data;
+ const offerQ=(await post('/supplier-offers',{product:q._id,supplier:supplier._id,desk:b._id,price:300})).body.data;
+ const order=(await post('/orders',{contact:customer._id,lines:[{product:p._id,quantity:1},{product:q._id,quantity:1}]})).body.data;await post('/documents/'+order._id+'/transition',{action:'confirmed'});
+ const now=new Date(),start=new Date(now.getTime()-86400000).toISOString(),end=new Date(now.getTime()+86400000).toISOString();const w=(await post('/buying-windows',{name:'Desk run',start,end})).body.data;
+ const result=await post('/buying-windows/'+w._id+'/purchase',{lines:[{product:p._id,offer:offerA.body.data._id,quantity:1},{product:q._id,offer:offerQ._id,quantity:1}]});expect(result.status).toBe(200);expect(result.body.data).toHaveLength(2);expect(new Set(result.body.data.map(d=>d.supplierDesk)).size).toBe(2);
+ const prices=await request(app).get('/api/v1/supplier-offers/'+offerA.body.data._id+'/prices').set({Authorization:'Bearer '+token});expect(prices.body.data[0].price).toBe(400);
+});
