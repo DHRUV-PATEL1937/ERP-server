@@ -40,6 +40,17 @@ it('receives retailer and wholesaler signup applications without creating live c
   expect(invalid.status).toBe(400);
   expect(await Contact.countDocuments({organization:org._id,kind:'customer'})).toBe(2);
 });
+it('lets an admin approve an application, create a portal account and issue a one-time code',async()=>{
+  const submitted=await request(app).post('/api/v1/public/submissions').send({kind:'trade',customerType:'retailer',businessName:'New Retailer',contactName:'Morgan',email:'new-retailer@example.test',phone:'0412345678',address:'Perth'});
+  expect(submitted.status).toBe(201);
+  const applications=await get('/submissions',admin);const application=applications.body.data.find(x=>x.data.email==='new-retailer@example.test');
+  expect(application).toBeTruthy();
+  const approved=await request(app).post(`/api/v1/submissions/${application._id}/approve`).set('Authorization','Bearer '+admin);
+  expect(approved.status).toBe(201);expect(approved.body.data.customer).toMatchObject({name:'New Retailer',customerType:'retailer'});
+  const login=await request(app).post('/api/v1/customer/login').send({code:approved.body.data.orderingCode});
+  expect(login.status).toBe(200);expect(login.body.data.customer.customerType).toBe('retailer');
+  expect((await request(app).post(`/api/v1/submissions/${application._id}/approve`).set('Authorization','Bearer '+admin)).status).toBe(409);
+});
 it('creates normal server-priced orders, rejects forged prices and retries idempotently',async()=>{
   const body={lines:[{product:String(p._id),quantity:2}],deliveryDate:'2090-01-02T12:00:00.000Z'},key=crypto.randomUUID();
   const x=await post('/customer/orders',body,tokenA,key);expect(x.status).toBe(201);expect(x.body.data.total).toBe(900);
